@@ -22,15 +22,15 @@
 
 		HELLO          C  string client_name
 		HELLO_REPLY    A  uint16 protocol_version, string agent_version, string platform,
-		                  uint32 capabilities (CapabilityNative | CapabilityGeneric)
+						  uint32 capabilities (CapabilityNative | CapabilityGeneric)
 		WATCH          C  uint32 watch_id, string path, uint8 flags (WatchFlag*),
-		                  uint32 generic_polling_interval_ms
+						  uint32 generic_polling_interval_ms
 		WATCH_OK       A  uint32 watch_id, uint8 backend (BackendNative | BackendGeneric)
 		WATCH_ERROR    A  uint32 watch_id, int32 efsw_error, string message
 		UNWATCH        C  uint32 watch_id
 		UNWATCH_OK     A  uint32 watch_id
 		EVENT_BATCH    A  uint32 watch_id, uint32 count,
-		                  count x { uint8 action, string path, string old_path }
+						  count x { uint8 action, string path, string old_path }
 		MISSED_EVENTS  A  uint32 watch_id
 		PING           C  uint32 nonce
 		PONG           A  uint32 nonce
@@ -107,25 +107,23 @@ class Writer {
 	}
 
 	Writer& u16( uint16_t value ) {
-		mData.push_back( static_cast<uint8_t>( value >> 8 ) );
-		mData.push_back( static_cast<uint8_t>( value ) );
-		return *this;
+		const uint8_t bytes[2] = { static_cast<uint8_t>( value >> 8 ),
+								   static_cast<uint8_t>( value ) };
+		return append( bytes, sizeof( bytes ) );
 	}
 
 	Writer& u32( uint32_t value ) {
-		mData.push_back( static_cast<uint8_t>( value >> 24 ) );
-		mData.push_back( static_cast<uint8_t>( value >> 16 ) );
-		mData.push_back( static_cast<uint8_t>( value >> 8 ) );
-		mData.push_back( static_cast<uint8_t>( value ) );
-		return *this;
+		const uint8_t bytes[4] = {
+			static_cast<uint8_t>( value >> 24 ), static_cast<uint8_t>( value >> 16 ),
+			static_cast<uint8_t>( value >> 8 ), static_cast<uint8_t>( value ) };
+		return append( bytes, sizeof( bytes ) );
 	}
 
 	Writer& i32( int32_t value ) { return u32( static_cast<uint32_t>( value ) ); }
 
 	Writer& str( const std::string& value ) {
 		u32( static_cast<uint32_t>( value.size() ) );
-		mData.insert( mData.end(), value.begin(), value.end() );
-		return *this;
+		return append( reinterpret_cast<const uint8_t*>( value.data() ), value.size() );
 	}
 
 	const std::vector<uint8_t>& data() const { return mData; }
@@ -134,29 +132,41 @@ class Writer {
 
 	/** @return The complete frame (header + payload). */
 	std::vector<uint8_t> frame( uint16_t type ) const {
-		std::vector<uint8_t> out;
-		out.reserve( HeaderSize + mData.size() );
+		std::vector<uint8_t> out( HeaderSize + mData.size() );
 		uint32_t size = static_cast<uint32_t>( mData.size() );
-		out.push_back( static_cast<uint8_t>( size >> 24 ) );
-		out.push_back( static_cast<uint8_t>( size >> 16 ) );
-		out.push_back( static_cast<uint8_t>( size >> 8 ) );
-		out.push_back( static_cast<uint8_t>( size ) );
-		out.push_back( static_cast<uint8_t>( ProtocolVersion >> 8 ) );
-		out.push_back( static_cast<uint8_t>( ProtocolVersion ) );
-		out.push_back( static_cast<uint8_t>( type >> 8 ) );
-		out.push_back( static_cast<uint8_t>( type ) );
-		out.insert( out.end(), mData.begin(), mData.end() );
+		out[0] = static_cast<uint8_t>( size >> 24 );
+		out[1] = static_cast<uint8_t>( size >> 16 );
+		out[2] = static_cast<uint8_t>( size >> 8 );
+		out[3] = static_cast<uint8_t>( size );
+		out[4] = static_cast<uint8_t>( ProtocolVersion >> 8 );
+		out[5] = static_cast<uint8_t>( ProtocolVersion );
+		out[6] = static_cast<uint8_t>( type >> 8 );
+		out[7] = static_cast<uint8_t>( type );
+		if ( !mData.empty() )
+			std::memcpy( &out[HeaderSize], &mData[0], mData.size() );
 		return out;
 	}
 
   private:
+	/* One resize and copy per field: GCC 13 reports false -Wstringop-overflow warnings for
+	 * inlined push_back sequences followed by a range insert. */
+	Writer& append( const uint8_t* bytes, size_t count ) {
+		if ( count == 0 )
+			return *this;
+		const size_t at = mData.size();
+		mData.resize( at + count );
+		std::memcpy( &mData[at], bytes, count );
+		return *this;
+	}
+
 	std::vector<uint8_t> mData;
 };
 
 /** Bounds-checked payload reader. Any overrun sets ok() to false and yields zero values. */
 class Reader {
   public:
-	Reader( const uint8_t* data, size_t size ) : mData( data ), mSize( size ), mPos( 0 ), mOk( true ) {}
+	Reader( const uint8_t* data, size_t size ) :
+		mData( data ), mSize( size ), mPos( 0 ), mOk( true ) {}
 
 	explicit Reader( const std::vector<uint8_t>& data ) :
 		mData( data.empty() ? NULL : &data[0] ), mSize( data.size() ), mPos( 0 ), mOk( true ) {}
@@ -291,7 +301,7 @@ struct EventPath {
 								 std::string path ) {
 		const std::string& prefix =
 			!realRoot.empty() && path.compare( 0, realRoot.size(), realRoot ) == 0 ? realRoot
-																				  : root;
+																				   : root;
 		if ( path.compare( 0, prefix.size(), prefix ) == 0 )
 			path.erase( 0, prefix.size() );
 		while ( !path.empty() && path[path.size() - 1] == '/' )
