@@ -47,6 +47,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -154,6 +155,10 @@ class Writer {
 		if ( count == 0 )
 			return *this;
 		const size_t at = mData.size();
+		// No frame holds more than MaxPayloadSize bytes. The bound also tells GCC 13 that
+		// at + count cannot wrap, which it otherwise reports as a memcpy of ~2^64 bytes.
+		if ( count > MaxPayloadSize || at > MaxPayloadSize - count )
+			throw std::length_error( "efsw agent frame payload too large" );
 		mData.resize( at + count );
 		std::memcpy( &mData[at], bytes, count );
 		return *this;
