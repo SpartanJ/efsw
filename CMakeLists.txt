@@ -23,7 +23,7 @@ option(BUILD_STATIC_LIBS "Build efsw as a static library" ON)
 option(BUILD_TEST_APP "Build the test app" ${ESFW_MAIN_PROJECT})
 option(EFSW_INSTALL "Add efsw install targets" ${ESFW_MAIN_PROJECT})
 option(BUILD_AGENT "Build efsw-agent (remote watching over stdin/stdout)" ${ESFW_MAIN_PROJECT})
-option(BUILD_FUZZER "Build efsw-fuzz, the file system fuzzer (POSIX only, see src/fuzz/README.md)" ${ESFW_MAIN_PROJECT})
+option(BUILD_FUZZER "Build efsw-fuzz, the file system fuzzer (see src/fuzz/README.md)" ${ESFW_MAIN_PROJECT})
 
 add_library(efsw)
 
@@ -217,8 +217,10 @@ if(BUILD_AGENT AND BUILD_STATIC_LIBS)
 	endif()
 endif()
 
-if(BUILD_FUZZER AND BUILD_STATIC_LIBS AND NOT WIN32)
+if(BUILD_FUZZER AND BUILD_STATIC_LIBS)
 	add_executable(efsw-fuzz src/fuzz/efsw-fuzz.cpp)
+	# std::filesystem, on Windows.
+	target_compile_features(efsw-fuzz PRIVATE cxx_std_17)
 	target_link_libraries(efsw-fuzz efsw-static)
 	if(NOT APPLE AND NOT(${CMAKE_SYSTEM_NAME} MATCHES "Haiku"))
 		target_link_libraries(efsw-fuzz Threads::Threads)

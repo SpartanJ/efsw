@@ -9,8 +9,8 @@ existed, and missing events.
 It found most of the ordering bugs of `Options::ReportCrossDirectoryMoves` on the polling
 backends, and some in inotify, that targeted tests had missed.
 
-POSIX only: Linux, macOS, the BSDs. The source, `efsw-fuzz.cpp`, describes the checks in
-detail.
+It runs on Linux, macOS, the BSDs and Windows. The source, `efsw-fuzz.cpp`, describes the
+checks in detail.
 
 ## Building
 
@@ -21,6 +21,14 @@ premake5 gmake
 cd make/linux        # or make/macosx, make/bsd
 make efsw-fuzz       # bin/efsw-fuzz-debug
 make config=release_x86_64 efsw-fuzz   # bin/efsw-fuzz-release
+```
+
+On Windows, generate the Visual Studio solution and build the project, which needs C++17 for
+`std::filesystem`:
+
+```bat
+premake5 vs2022
+msbuild make\windows\efsw-fuzz.vcxproj -p:Configuration=Release -p:Platform=x64
 ```
 
 `premake4` works the same way. With CMake, the `efsw-fuzz` target is built when efsw is the
@@ -58,7 +66,8 @@ efsw-fuzz [seed] [rounds] [options]
 | `--strict` | Don't accept the polling backends' conventions; see below. |
 | `--verbose` | Also print the rounds that pass. |
 
-It works in a new directory under `/tmp` with four recursive registrations, `w0` to `w3`, and an
+It works in a new directory of the system's temporary directory (`/tmp` on POSIX, `%TEMP%` on
+Windows), with four recursive registrations, `w0` to `w3`, and an
 unwatched `out` directory that entries can leave to and come back from. Each round makes 1 to
 `--maxops` operations: create a file, make a directory, rename (into any directory, sometimes to
 a new name), remove a tree, append to a file, or sleep part of a polling interval, so that the
@@ -157,7 +166,9 @@ mind when reading results:
 ## Notes
 
 - The fuzzer leaves nothing behind when it finishes. A run that is killed leaves its directory
-  in `/tmp/efsw-fuzz-*`.
+  in `/tmp/efsw-fuzz-*`, or `%TEMP%\efsw-fuzz-*` on Windows.
+- On Windows, `campaign.sh` runs under Git for Windows' bash, which has `xargs` and `seq`. The
+  fuzzer prints paths with `/` there too: it converts the ones efsw reports with `\`.
 - The cleaned-up fuzzer draws the same random numbers in the same order as the original review
   tool, so seed numbers in earlier reports still give the same operations.
 - Campaigns so far ran on Linux, with inotify and the generic backend. On macOS and FreeBSD the

@@ -217,11 +217,11 @@ workspace "efsw"
 			targetname "efsw-unit_tests-reldbginfo"
 			conf_warnings()
 
-	-- The file system fuzzer: POSIX only. See src/fuzz/README.md.
-	if not os.istarget("windows") then
+	-- The file system fuzzer. See src/fuzz/README.md.
 	project "efsw-fuzz"
 		kind "ConsoleApp"
 		language "C++"
+		cppdialect "C++17"
 		links { "efsw-static-lib" }
 		files { "src/fuzz/*.cpp" }
 		includedirs { "include" }
@@ -245,7 +245,6 @@ workspace "efsw"
 			optimize "On"
 			targetname "efsw-fuzz-reldbginfo"
 			conf_warnings()
-	end
 
 	project "efsw-test-stdc"
 		kind "ConsoleApp"

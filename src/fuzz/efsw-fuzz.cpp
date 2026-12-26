@@ -9,7 +9,7 @@
 // polling backends: see README.md next to this file for how to run it, read its output, and
 // compare two builds.
 //
-// Layout, in a new directory under /tmp:
+// Layout, in a new directory of the system's temporary directory:
 //   w0 .. w3  four recursive registrations. w0, w1 and w2 opt in to ReportCrossDirectoryMoves,
 //             w3 does not, unless --optall.
 //   out       not watched: entries moved there leave the watches, and may come back.
@@ -36,9 +36,10 @@
 // A seed fixes the operations, not the timing: whether a seed fails can depend on how the
 // operations fall into polling passes or inotify reads, and so on the load of the machine.
 //
-// POSIX only. Usage: efsw-fuzz --help
-#include <efsw/efsw.hpp>
+// Linux, macOS, the BSDs and Windows; on Windows it needs C++17, for std::filesystem.
+// Usage: efsw-fuzz --help
 #include "replay.hpp"
+#include <efsw/efsw.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -46,19 +47,191 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dirent.h>
-#include <fcntl.h>
 #include <map>
 #include <mutex>
 #include <random>
 #include <set>
 #include <string>
-#include <sys/stat.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
+#ifdef _WIN32
+#include <filesystem>
+#include <system_error>
+#else
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace {
+
+// The file system operations, with paths using '/' on every platform. On POSIX they are the
+// system calls the fuzzer always used, so that a seed keeps giving the same operations; on
+// Windows, std::filesystem, which accepts '/'.
+#ifdef _WIN32
+namespace fsys = std::filesystem;
+
+bool isDirectory( const std::string& path ) {
+	std::error_code error;
+	return fsys::is_directory( fsys::symlink_status( fsys::u8path( path ), error ) );
+}
+
+bool isRegularFile( const std::string& path ) {
+	std::error_code error;
+	return fsys::is_regular_file( fsys::symlink_status( fsys::u8path( path ), error ) );
+}
+
+bool exists( const std::string& path ) {
+	std::error_code error;
+	return fsys::exists( fsys::symlink_status( fsys::u8path( path ), error ) );
+}
+
+/// The names in a directory, in the order the system lists them.
+std::vector<std::string> names( const std::string& directory ) {
+	std::vector<std::string> found;
+	std::error_code error;
+	for ( fsys::directory_iterator it( fsys::u8path( directory ), error ), end; !error && it != end;
+		  it.increment( error ) )
+		found.push_back( it->path().filename().u8string() );
+	return found;
+}
+
+void makeDirectory( const std::string& path ) {
+	std::error_code error;
+	fsys::create_directory( fsys::u8path( path ), error );
+}
+
+void createFile( const std::string& path ) {
+	FILE* file = NULL;
+	if ( 0 == _wfopen_s( &file, fsys::u8path( path ).c_str(), L"ab" ) && file )
+		fclose( file );
+}
+
+void appendToFile( const std::string& path ) {
+	FILE* file = NULL;
+	if ( 0 == _wfopen_s( &file, fsys::u8path( path ).c_str(), L"ab" ) && file ) {
+		fputc( 'x', file );
+		fclose( file );
+	}
+}
+
+/// @return 0, or -1 as rename() does.
+int renamePath( const std::string& source, const std::string& destination ) {
+	std::error_code error;
+	fsys::rename( fsys::u8path( source ), fsys::u8path( destination ), error );
+	return error ? -1 : 0;
+}
+
+void removeEntry( const std::string& path, bool directory ) {
+	(void)directory;
+	std::error_code error;
+	fsys::remove( fsys::u8path( path ), error );
+}
+
+/// A new directory in the temporary directory, by its resolved path with '/', or empty.
+std::string makeRoot() {
+	std::error_code error;
+	const fsys::path temporary = fsys::temp_directory_path( error );
+	if ( error )
+		return "";
+	std::random_device random;
+	for ( int attempt = 0; attempt < 100; attempt++ ) {
+		const fsys::path candidate = temporary / ( "efsw-fuzz-" + std::to_string( random() ) );
+		if ( fsys::create_directory( candidate, error ) ) {
+			const fsys::path resolved = fsys::canonical( candidate, error );
+			return error ? "" : resolved.generic_u8string();
+		}
+	}
+	return "";
+}
+
+/// efsw reports Windows paths with '\\': the model uses '/'.
+std::string portable( std::string path ) {
+	std::replace( path.begin(), path.end(), '\\', '/' );
+	return path;
+}
+
+bool isAbsolute( const std::string& path ) {
+	return ( !path.empty() && path[0] == '/' ) || ( path.size() > 2 && path[1] == ':' );
+}
+#else
+bool isDirectory( const std::string& path ) {
+	struct stat st;
+	return lstat( path.c_str(), &st ) == 0 && S_ISDIR( st.st_mode );
+}
+
+bool isRegularFile( const std::string& path ) {
+	struct stat st;
+	return lstat( path.c_str(), &st ) == 0 && S_ISREG( st.st_mode );
+}
+
+bool exists( const std::string& path ) {
+	struct stat st;
+	return lstat( path.c_str(), &st ) == 0;
+}
+
+/// The names in a directory, in the order the system lists them.
+std::vector<std::string> names( const std::string& directory ) {
+	std::vector<std::string> found;
+	if ( DIR* dir = opendir( directory.c_str() ) ) {
+		while ( dirent* entry = readdir( dir ) ) {
+			std::string name( entry->d_name );
+			if ( name != "." && name != ".." )
+				found.push_back( name );
+		}
+		closedir( dir );
+	}
+	return found;
+}
+
+void makeDirectory( const std::string& path ) {
+	mkdir( path.c_str(), 0755 );
+}
+
+void createFile( const std::string& path ) {
+	close( open( path.c_str(), O_CREAT | O_WRONLY, 0644 ) );
+}
+
+void appendToFile( const std::string& path ) {
+	int fd = open( path.c_str(), O_WRONLY | O_APPEND );
+	if ( fd >= 0 ) {
+		if ( write( fd, "x", 1 ) < 0 ) {
+		}
+		close( fd );
+	}
+}
+
+int renamePath( const std::string& source, const std::string& destination ) {
+	return rename( source.c_str(), destination.c_str() );
+}
+
+void removeEntry( const std::string& path, bool directory ) {
+	if ( directory )
+		rmdir( path.c_str() );
+	else
+		unlink( path.c_str() );
+}
+
+/// A new directory in /tmp, by its resolved path, or empty.
+std::string makeRoot() {
+	char tmpl[] = "/tmp/efsw-fuzz-XXXXXX";
+	if ( !mkdtemp( tmpl ) )
+		return "";
+	// Resolved: efsw reports real paths, and /tmp can be a symbolic link, as on macOS.
+	char resolved[PATH_MAX];
+	return realpath( tmpl, resolved ) ? std::string( resolved ) : std::string();
+}
+
+std::string portable( const std::string& path ) {
+	return path;
+}
+
+bool isAbsolute( const std::string& path ) {
+	return !path.empty() && path[0] == '/';
+}
+#endif
 
 struct Event {
 	efsw::WatchID id;
@@ -74,7 +247,7 @@ struct Listener : efsw::FileWatchListener {
 	void handleFileAction( efsw::WatchID id, const std::string& dir, const std::string& file,
 						   efsw::Action action, const std::string& old ) override {
 		std::lock_guard<std::mutex> lock( gMutex );
-		gEvents.push_back( { id, dir, file, old, action } );
+		gEvents.push_back( { id, portable( dir ), portable( file ), portable( old ), action } );
 	}
 };
 
@@ -86,42 +259,26 @@ std::string join( std::string dir, const std::string& file ) {
 
 /// Adds the paths below abs, relative to it with a leading "/" prefixed by rel.
 void listTree( const std::string& abs, const std::string& rel, std::set<std::string>& out ) {
-	DIR* dir = opendir( abs.c_str() );
-	if ( !dir )
-		return;
-	while ( dirent* entry = readdir( dir ) ) {
-		std::string name( entry->d_name );
-		if ( name == "." || name == ".." )
-			continue;
+	for ( const std::string& name : names( abs ) ) {
 		std::string path = rel + "/" + name;
 		out.insert( path );
-		struct stat st;
-		if ( lstat( ( abs + "/" + name ).c_str(), &st ) == 0 && S_ISDIR( st.st_mode ) )
+		if ( isDirectory( abs + "/" + name ) )
 			listTree( abs + "/" + name, path, out );
 	}
-	closedir( dir );
 }
 
 void removeTree( const std::string& path ) {
-	struct stat st;
-	if ( lstat( path.c_str(), &st ) != 0 )
+	if ( !exists( path ) )
 		return;
-	if ( S_ISDIR( st.st_mode ) ) {
+	if ( isDirectory( path ) ) {
 		std::set<std::string> children;
-		DIR* dir = opendir( path.c_str() );
-		if ( dir ) {
-			while ( dirent* entry = readdir( dir ) ) {
-				std::string name( entry->d_name );
-				if ( name != "." && name != ".." )
-					children.insert( path + "/" + name );
-			}
-			closedir( dir );
-		}
+		for ( const std::string& name : names( path ) )
+			children.insert( path + "/" + name );
 		for ( const std::string& child : children )
 			removeTree( child );
-		rmdir( path.c_str() );
+		removeEntry( path, true );
 	} else {
-		unlink( path.c_str() );
+		removeEntry( path, false );
 	}
 }
 
@@ -231,34 +388,27 @@ int main( int argc, char** argv ) {
 	}
 	const unsigned seed = (unsigned)seedValue;
 
-	char tmpl[] = "/tmp/efsw-fuzz-XXXXXX";
-	if ( !mkdtemp( tmpl ) ) {
-		perror( "mkdtemp" );
+	const std::string root = makeRoot();
+	if ( root.empty() ) {
+		fprintf( stderr, "could not create the temporary directory\n" );
 		return 2;
 	}
-	// Resolved: efsw reports real paths, and /tmp can be a symbolic link, as on macOS.
-	char resolved[PATH_MAX];
-	if ( !realpath( tmpl, resolved ) ) {
-		perror( "realpath" );
-		return 2;
-	}
-	std::string root = resolved;
 	const int W = 4;
 	std::vector<std::string> wroot;
 	for ( int i = 0; i < W; i++ ) {
 		wroot.push_back( root + "/w" + std::to_string( i ) );
-		mkdir( wroot.back().c_str(), 0755 );
+		makeDirectory( wroot.back() );
 	}
-	mkdir( ( root + "/out" ).c_str(), 0755 );
+	makeDirectory( root + "/out" );
 
 	// Every random draw below is part of what a seed reproduces: keep their number and order.
 	std::mt19937 rng( seed );
 	auto rnd = [&]( int n ) { return (int)( rng() % n ); };
 	// Pre-populate a little.
 	for ( int i = 0; i < W; i++ ) {
-		mkdir( ( wroot[i] + "/d" ).c_str(), 0755 );
-		close( open( ( wroot[i] + "/d/f" ).c_str(), O_CREAT | O_WRONLY, 0644 ) );
-		close( open( ( wroot[i] + "/g" ).c_str(), O_CREAT | O_WRONLY, 0644 ) );
+		makeDirectory( wroot[i] + "/d" );
+		createFile( wroot[i] + "/d/f" );
+		createFile( wroot[i] + "/g" );
 	}
 
 	Listener listener;
@@ -314,15 +464,9 @@ int main( int argc, char** argv ) {
 			for ( const std::string& path : relative )
 				paths.insert( wroot[i] + path );
 		}
-		if ( nested ) {
-			DIR* dir = opendir( root.c_str() );
-			while ( dirent* entry = readdir( dir ) ) {
-				std::string name( entry->d_name );
-				if ( name != "." && name != ".." )
-					paths.insert( root + "/" + name );
-			}
-			closedir( dir );
-		}
+		if ( nested )
+			for ( const std::string& name : names( root ) )
+				paths.insert( root + "/" + name );
 		return paths;
 	};
 	model = snapshot();
@@ -356,11 +500,8 @@ int main( int argc, char** argv ) {
 			dirs.push_back( root + "/out" );
 			if ( nested ) {
 				dirs.push_back( root );
-				DIR* dir = opendir( root.c_str() );
-				while ( dirent* entry = readdir( dir ) ) {
-					std::string name( entry->d_name );
-					if ( name == "." || name == ".." || name == "out" ||
-						 ( name.size() == 2 && name[0] == 'w' ) )
+				for ( const std::string& name : names( root ) ) {
+					if ( name == "out" || ( name.size() == 2 && name[0] == 'w' ) )
 						continue;
 					all.push_back( root + "/" + name );
 					std::set<std::string> below;
@@ -368,31 +509,28 @@ int main( int argc, char** argv ) {
 					for ( const std::string& path : below )
 						all.push_back( root + "/" + name + path );
 				}
-				closedir( dir );
 			}
 			relative.clear();
 			listTree( root + "/out", "", relative );
 			for ( const std::string& path : relative )
 				all.push_back( root + "/out" + path );
-			for ( const std::string& path : all ) {
-				struct stat st;
-				if ( lstat( path.c_str(), &st ) == 0 && S_ISDIR( st.st_mode ) )
+			for ( const std::string& path : all )
+				if ( isDirectory( path ) )
 					dirs.push_back( path );
-			}
 			int kind = rnd( 10 );
 			std::string name = "n" + std::to_string( nameCounter++ );
 			char line[1024];
 			if ( kind == 0 ) {
-				std::string path = dirs[rnd( dirs.size() )] + "/" + name;
-				close( open( path.c_str(), O_CREAT | O_WRONLY, 0644 ) );
+				std::string path = dirs[rnd( static_cast<int>( dirs.size() ) )] + "/" + name;
+				createFile( path );
 				snprintf( line, sizeof line, "create %s", path.c_str() );
 			} else if ( kind == 1 ) {
-				std::string path = dirs[rnd( dirs.size() )] + "/" + name;
-				mkdir( path.c_str(), 0755 );
+				std::string path = dirs[rnd( static_cast<int>( dirs.size() ) )] + "/" + name;
+				makeDirectory( path );
 				snprintf( line, sizeof line, "mkdir %s", path.c_str() );
 			} else if ( kind <= 6 && !all.empty() ) {
-				std::string source = all[rnd( all.size() )];
-				std::string into = dirs[rnd( dirs.size() )];
+				std::string source = all[rnd( static_cast<int>( all.size() ) )];
+				std::string into = dirs[rnd( static_cast<int>( dirs.size() ) )];
 				// Not into itself; drawn again.
 				if ( into.compare( 0, source.size() + 1, source + "/" ) == 0 || into == source ) {
 					op--;
@@ -401,28 +539,21 @@ int main( int argc, char** argv ) {
 				std::string destination =
 					into + "/" +
 					( rnd( 3 ) == 0 ? name : source.substr( source.rfind( '/' ) + 1 ) );
-				struct stat st;
-				if ( lstat( destination.c_str(), &st ) == 0 ) {
+				if ( exists( destination ) ) {
 					op--;
 					continue;
 				}
-				int result = rename( source.c_str(), destination.c_str() );
+				int result = renamePath( source, destination );
 				snprintf( line, sizeof line, "rename %s -> %s (%d)", source.c_str(),
 						  destination.c_str(), result );
 			} else if ( kind == 7 && !all.empty() ) {
-				std::string path = all[rnd( all.size() )];
+				std::string path = all[rnd( static_cast<int>( all.size() ) )];
 				removeTree( path );
 				snprintf( line, sizeof line, "rm -rf %s", path.c_str() );
 			} else if ( kind == 8 && !all.empty() ) {
-				std::string path = all[rnd( all.size() )];
-				struct stat st;
-				if ( lstat( path.c_str(), &st ) == 0 && S_ISREG( st.st_mode ) ) {
-					int fd = open( path.c_str(), O_WRONLY | O_APPEND );
-					if ( fd >= 0 ) {
-						if ( write( fd, "x", 1 ) < 0 ) {
-						}
-						close( fd );
-					}
+				std::string path = all[rnd( static_cast<int>( all.size() ) )];
+				if ( isRegularFile( path ) ) {
+					appendToFile( path );
 					snprintf( line, sizeof line, "write %s", path.c_str() );
 				} else {
 					op--;
@@ -437,9 +568,26 @@ int main( int argc, char** argv ) {
 			operations.push_back( line );
 		}
 		// Waits for the events: up to two more polling passes and a margin, or for inotify's
-		// batches. Under heavy load events can arrive later, and are then reported by the next
-		// round, which fails too.
-		std::this_thread::sleep_for( std::chrono::milliseconds( polling ? 5 * ms : 150 ) );
+		// batches. Then, while events still arrive, until three polling intervals pass with none:
+		// a loaded machine can deliver held events later. Bounded, so that a backend reporting
+		// without end still ends the round.
+		const int settle = polling ? 5 * ms : 150;
+		std::this_thread::sleep_for( std::chrono::milliseconds( settle ) );
+		{
+			const int quiet = polling ? 3 * ms : 100;
+			size_t seen = 0;
+			{
+				std::lock_guard<std::mutex> lock( gMutex );
+				seen = gEvents.size();
+			}
+			for ( int waited = 0; waited < 20 * settle; waited += quiet ) {
+				std::this_thread::sleep_for( std::chrono::milliseconds( quiet ) );
+				std::lock_guard<std::mutex> lock( gMutex );
+				if ( gEvents.size() == seen )
+					break;
+				seen = gEvents.size();
+			}
+		}
 		std::vector<Event> events;
 		{
 			std::lock_guard<std::mutex> lock( gMutex );
@@ -479,9 +627,8 @@ int main( int argc, char** argv ) {
 					it = model.erase( it );
 			} else if ( event.action == efsw::Actions::Moved ) {
 				// Absolute between registrations, relative to the directory within one.
-				std::string old = ( !event.old.empty() && event.old[0] == '/' )
-									  ? event.old
-									  : join( event.dir, event.old );
+				std::string old =
+					isAbsolute( event.old ) ? event.old : join( event.dir, event.old );
 				int oldRegistration = registrationOfPath( old );
 				if ( !efsw_fuzz::Replay::allowsMove( oldRegistration, registration, opted ) )
 					errors.push_back( "Moved across non-opted registrations: " + old + " -> " +

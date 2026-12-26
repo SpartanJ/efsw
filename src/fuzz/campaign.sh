@@ -43,10 +43,15 @@ export fuzzer logs rounds
 seq "$first" "$last" | xargs -P "$jobs" -I{} sh -c \
 	'"$fuzzer" {} "$rounds" "$@" > "$logs/seed_{}.log" 2>&1' sh "$@"
 
-seedsOf() { sed 's/.*seed_\([0-9]*\)\.log/\1/' | sort -n | tr '\n' ' '; }
-failing=$(grep -l "FAILED" "$logs"/seed_*.log 2>/dev/null | seedsOf)
-# A seed that did not finish, on an error or a timeout, has no summary line.
-broken=$(grep -L "^seed [0-9]*: [0-9]* failing rounds of" "$logs"/seed_*.log 2>/dev/null | seedsOf)
+# Seed by seed, in order: no sort, which on Windows can be the system's sort.exe instead.
+failing=
+broken=
+for seed in $(seq "$first" "$last"); do
+	log="$logs/seed_$seed.log"
+	grep -q "FAILED" "$log" 2>/dev/null && failing="$failing$seed "
+	# A seed that did not finish, on an error or a timeout, has no summary line.
+	grep -q "^seed [0-9]*: [0-9]* failing rounds of" "$log" 2>/dev/null || broken="$broken$seed "
+done
 total=$((last - first + 1))
 echo "$(echo $failing | wc -w | tr -d ' ') of $total seeds failed${failing:+: $failing}"
 [ -z "$broken" ] || echo "$(echo $broken | wc -w | tr -d ' ') of $total seeds did not finish: $broken"
