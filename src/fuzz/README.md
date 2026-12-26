@@ -171,9 +171,9 @@ mind when reading results:
   fuzzer prints paths with `/` there too: it converts the ones efsw reports with `\`.
 - The cleaned-up fuzzer draws the same random numbers in the same order as the original review
   tool, so seed numbers in earlier reports still give the same operations.
-- Campaigns so far ran on Linux, with inotify and the generic backend. On macOS and FreeBSD the
-  fuzzer builds, and the generic backend (`--generic`) passes the same seeds. The native
-  backends there:
+- The generic backend passes the three generic layouts (busiest 1 to 400, generic and nested
+  generic 1 to 200) on Linux, FreeBSD, macOS and Windows. The native backends:
+  - **inotify** passes the native layouts on Linux.
   - **FSEvents** doesn't pass: it may report more actions than occurred, as the main README
     says, such as an `Add` for a file that was only written, or a `Delete` for a file created
     and removed between two events. The replay reports those as errors.
