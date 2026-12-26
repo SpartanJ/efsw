@@ -102,7 +102,9 @@ void DirWatcherGeneric::addChildren( bool reportNewFiles ) {
 				std::string curPath;
 				std::string link( FileSystem::getLinkRealPath( file.Filepath, curPath ) );
 
-				dir = FileSystem::fileNameFromPath( file.Filepath );
+				// By its name, as the scans find it gone; a followed link is watched at its target.
+				const std::string name = FileSystem::fileNameFromPath( file.Filepath );
+				dir = name;
 
 				if ( "" != link ) {
 					/// Avoid adding symlinks directories if it's now enabled
@@ -126,13 +128,14 @@ void DirWatcherGeneric::addChildren( bool reportNewFiles ) {
 				}
 
 				if ( reportNewFiles ) {
-					handleAction( dir, Actions::Add, "", file );
+					handleAction( name, Actions::Add, "", file );
 				}
 
-				Directories[dir] =
+				DirWatcherGeneric* child =
 					new DirWatcherGeneric( this, Watch, dir, Recursive, reportNewFiles );
+				Directories[name] = child;
 
-				Directories[dir]->addChildren( reportNewFiles );
+				child->addChildren( reportNewFiles );
 			}
 		}
 	}

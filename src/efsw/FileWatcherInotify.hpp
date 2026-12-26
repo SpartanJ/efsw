@@ -148,6 +148,20 @@ class FileWatcherInotify : public FileWatcherImpl {
 	/// Dropped when the parent reports them deleted or moved away, or when the parent's watch is
 	/// deleted. Only used by the event thread.
 	std::unordered_multimap<WatcherInotify*, std::string> mPendingCoverage;
+	/// The watches of followed symbolic links, by the link's name in their parent's directory:
+	/// they watch the target at its own path, which is not below the link's, so that a Delete
+	/// or a move of the link finds them by name. Changed under mWatchesLock.
+	std::unordered_map<WatcherInotify*, std::string> mFollowedLinks;
+	/// Follows a followed link's rename or move to the watch's directory: within the
+	/// registration its watch changes parent and name; from another, the old one is removed
+	/// and this registration follows the link again.
+	void moveFollowedLink( WatcherInotify* watch, const std::string& filename,
+						   const std::string& oldFilename );
+
+	/// The watch of the followed link with the name in the parent's directory, or NULL.
+	/// mWatchesLock must be held.
+	WatcherInotify* followedLinkLocked( WatcherInotify* parent, const std::string& name );
+
 	/// The watches with pending directories that renameWatchedDirectoriesLocked() relocated.
 	std::vector<WatcherInotify*> mRelocated;
 	/// Installs the coverage of the pending directories of the relocated watches that exist

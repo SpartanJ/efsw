@@ -182,6 +182,8 @@ WatchID FileWatcherInotify::addWatch( const std::string& directory, FileWatchLis
 	{
 		Lock lock( mWatchesLock );
 		registerWatchLocked( pWatch );
+		if ( NULL != parent && "" != link )
+			mFollowedLinks[pWatch] = FileSystem::fileNameFromPath( directory );
 	}
 
 	if ( NULL == pWatch->Parent ) {
@@ -292,8 +294,22 @@ void FileWatcherInotify::removeWatchLocked( WatcherInotify* watch, bool skipInot
 		unregisterWatchLocked( subtree[i], false );
 }
 
+WatcherInotify* FileWatcherInotify::followedLinkLocked( WatcherInotify* parent,
+														const std::string& name ) {
+	if ( mFollowedLinks.empty() )
+		return NULL;
+	for ( WatcherInotify* child : parent->Children ) {
+		auto link = mFollowedLinks.find( child );
+		if ( link != mFollowedLinks.end() && link->second == name )
+			return child;
+	}
+	return NULL;
+}
+
 void FileWatcherInotify::unregisterWatchLocked( WatcherInotify* watch, bool skipInotifyRemove ) {
 	watch->Removed = true;
+	if ( !mFollowedLinks.empty() )
+		mFollowedLinks.erase( watch );
 	unindexWatchLocked( watch );
 	setParentLocked( watch, NULL );
 
@@ -752,6 +768,38 @@ void FileWatcherInotify::checkForNewWatcher( Watcher* watch, std::string fpath,
 	mPendingCoverage.emplace( parent, arrived ? *arrived : FileSystem::fileNameFromPath( fpath ) );
 }
 
+void FileWatcherInotify::moveFollowedLink( WatcherInotify* watch, const std::string& filename,
+										   const std::string& oldFilename ) {
+	// The old name, absolute from another directory, or relative to the watch's.
+	const bool absolute = !oldFilename.empty() && oldFilename[0] == FileSystem::getOSSlash();
+	std::string oldDirectory( absolute ? FileSystem::pathRemoveFileName( oldFilename )
+									   : watch->Directory );
+	FileSystem::dirAddSlashAtEnd( oldDirectory );
+	const std::string oldName( absolute ? FileSystem::fileNameFromPath( oldFilename )
+										: oldFilename );
+	bool followAgain = false;
+	{
+		Lock lock( mWatchesLock );
+		auto range = mWatchesRef.equal_range( oldDirectory );
+		for ( auto it = range.first; it != range.second; ++it ) {
+			WatcherInotify* link = followedLinkLocked( it->second, oldName );
+			if ( NULL == link )
+				continue;
+			if ( it->second->ID == watch->ID ) {
+				setParentLocked( link, watch );
+				mFollowedLinks[link] = filename;
+			} else {
+				// Left that registration: the one it entered follows it, as a new link.
+				removeWatchLocked( link );
+				followAgain = true;
+			}
+			break;
+		}
+	}
+	if ( followAgain )
+		checkForNewWatcher( watch, watch->Directory + filename );
+}
+
 void FileWatcherInotify::emitCrossDirectoryMove( Watcher* src, const std::string& srcFile,
 												 Watcher* dst, const std::string& dstFile,
 												 uint32_t mask ) {
@@ -900,6 +948,10 @@ void FileWatcherInotify::handleAction( Watcher* watch, const std::string& filena
 			notify( watch, filename, Actions::Modified );
 		} else {
 			notify( watch, filename, Actions::Moved, watch->OldFileName );
+			// A followed link renamed or moved: its watch follows it, by name.
+			if ( !( action & IN_ISDIR ) && !mFollowedLinks.empty() )
+				moveFollowedLink( static_cast<WatcherInotify*>( watch ), filename,
+								  watch->OldFileName );
 		}
 
 		// The event says whether a directory moved: by now it may have moved on, so the path
@@ -943,6 +995,10 @@ void FileWatcherInotify::handleAction( Watcher* watch, const std::string& filena
 			Lock l( mWatchesLock );
 			if ( WatcherInotify* erased = findWatchLocked( fpath, watch->ID ) )
 				removeWatchLocked( erased );
+			// A followed link watches its target at the target's path: found by its name.
+			else if ( WatcherInotify* link =
+						  followedLinkLocked( static_cast<WatcherInotify*>( watch ), filename ) )
+				removeWatchLocked( link );
 		}
 	}
 }
