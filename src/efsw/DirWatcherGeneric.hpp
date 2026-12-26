@@ -43,11 +43,14 @@ class DirWatcherGeneric {
   protected:
 	bool Deleted;
 
-	DirWatcherGeneric* createDirectory( const FileInfo& arrival );
+	/// Watches a directory that arrived. Its Add is reported unless reportArrival is false: a
+	/// directory renamed before it was watched, which the rename reports.
+	DirWatcherGeneric* createDirectory( const FileInfo& arrival, bool reportArrival = true );
 
 	void removeDirectory( std::string dir );
 
-	void moveDirectory( std::string oldDir, std::string newDir );
+	/// @return Whether the directory had a watcher, now at its new name.
+	bool moveDirectory( std::string oldDir, std::string newDir );
 
 
 	void handleAction( const std::string& filename, unsigned long action,

@@ -194,9 +194,13 @@ void DirWatcherGeneric::watch( bool reportOwnChange ) {
 		}
 
 		DiffMovedIterator( DirsMoved ) {
-			moveDirectory( ( *mit ).first, ( *mit ).second.Filepath );
+			const bool watched = moveDirectory( ( *mit ).first, ( *mit ).second.Filepath );
 			handleAction( ( *mit ).second.Filepath, Actions::Moved, ( *mit ).first,
 						  ( *mit ).second );
+			// Renamed after the scan that found it, before it was watched: watch it now, or
+			// what happens inside it is never reported.
+			if ( !watched && Recursive )
+				createDirectory( ( *mit ).second, false );
 		}
 	}
 
@@ -275,7 +279,8 @@ DirWatcherGeneric* DirWatcherGeneric::findDirWatcher( std::string dir ) {
 	return NULL;
 }
 
-DirWatcherGeneric* DirWatcherGeneric::createDirectory( const FileInfo& arrival ) {
+DirWatcherGeneric* DirWatcherGeneric::createDirectory( const FileInfo& arrival,
+													   bool reportArrival ) {
 	std::string newdir( arrival.Filepath );
 	FileSystem::dirRemoveSlashAtEnd( newdir );
 	newdir = FileSystem::fileNameFromPath( newdir );
@@ -294,7 +299,8 @@ DirWatcherGeneric* DirWatcherGeneric::createDirectory( const FileInfo& arrival )
 	if ( !fi.isDirectory() ) {
 		// The scan already saved this arrival. Even if it disappeared before discovery,
 		// report its Add: the next scan will report its Delete from that saved snapshot.
-		handleAction( newdir, Actions::Add, "", arrival );
+		if ( reportArrival )
+			handleAction( newdir, Actions::Add, "", arrival );
 		return NULL;
 	}
 
@@ -327,7 +333,8 @@ DirWatcherGeneric* DirWatcherGeneric::createDirectory( const FileInfo& arrival )
 	}
 
 	if ( !skip ) {
-		handleAction( newdir, Actions::Add, "", fi );
+		if ( reportArrival )
+			handleAction( newdir, Actions::Add, "", fi );
 
 		// A non-recursive watch reports the directory as one of its entries, but does not
 		// watch inside it.
@@ -374,7 +381,7 @@ void DirWatcherGeneric::removeDirectory( std::string dir ) {
 	}
 }
 
-void DirWatcherGeneric::moveDirectory( std::string oldDir, std::string newDir ) {
+bool DirWatcherGeneric::moveDirectory( std::string oldDir, std::string newDir ) {
 	FileSystem::dirRemoveSlashAtEnd( oldDir );
 	oldDir = FileSystem::fileNameFromPath( oldDir );
 
@@ -396,7 +403,9 @@ void DirWatcherGeneric::moveDirectory( std::string oldDir, std::string newDir ) 
 		Directories[newDir] = dw;
 
 		dw->resetDirectory( newDir );
+		return true;
 	}
+	return false;
 }
 
 bool DirWatcherGeneric::pathInWatches( std::string path ) {
