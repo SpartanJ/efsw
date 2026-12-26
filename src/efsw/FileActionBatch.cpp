@@ -649,6 +649,42 @@ bool FileActionBatch::relocatedDestination( size_t move, std::string& directory 
 	return changed;
 }
 
+bool FileActionBatch::departedTree( size_t move, std::vector<const FileInfo*>* entries ) {
+	const Event& destination = mEvents[move];
+	const std::string& root = destination.Info.Filepath;
+	const size_t length = directoryLength( root );
+	// The destination watch's Deletes collected after the arrival: in this pass's events, or
+	// held from them to the next pass.
+	auto collected = [&]( size_t i ) -> const Event* {
+		if ( i < mEvents.size() )
+			return i > move ? &mEvents[i] : NULL;
+		const Event& held = mHeld[i - mEvents.size()];
+		return held.Released ? NULL : &held;
+	};
+	auto deleted = [&]( const Event* event ) {
+		return NULL != event && Actions::Delete == event->ActionType && !event->Canceled &&
+			   event->Owner == destination.Owner && event->Info.Inode != 0;
+	};
+	const size_t count = mEvents.size() + mHeld.size();
+	bool departed = false;
+	for ( size_t i = 0; i < count && !departed; i++ ) {
+		const Event* event = collected( i );
+		departed = deleted( event ) && event->Info.identity() == destination.Info.identity() &&
+				   directoryLength( event->Info.Filepath ) == length &&
+				   0 == event->Info.Filepath.compare( 0, length, root, 0, length );
+	}
+	if ( !departed || NULL == entries )
+		return departed;
+	for ( size_t i = 0; i < count; i++ ) {
+		const Event* event = collected( i );
+		if ( deleted( event ) && event->Info.Filepath.size() > length + 1 &&
+			 event->Info.Filepath[length] == FileSystem::getOSSlash() &&
+			 event->Info.Filepath.compare( 0, length, root, 0, length ) == 0 )
+			entries->push_back( &event->Info );
+	}
+	return true;
+}
+
 bool FileActionBatch::destinationTree( size_t move, std::vector<const FileInfo*>& entries ) {
 	const Event& destination = mEvents[move];
 	if ( NULL == destination.Owner )
@@ -658,7 +694,8 @@ bool FileActionBatch::destinationTree( size_t move, std::vector<const FileInfo*>
 	const size_t begin = entries.size();
 	if ( !destination.Owner->collectTree( rootMoved ? relocated : destination.Info.Filepath,
 										  &entries ) )
-		return false;
+		// Gone from its watch since it was scanned there: its tree is in the watch's Deletes.
+		return !rootMoved && departedTree( move, &entries );
 	if ( move >= mPassReleased )
 		return true;
 	const std::string& root = rootMoved ? relocated : destination.Info.Filepath;
@@ -997,9 +1034,10 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 		if ( NULL == destination.Owner || destination.Canceled )
 			return false;
 		std::string relocated;
-		return destination.Owner->collectTree(
-			relocatedDestination( created, relocated ) ? relocated : destination.Info.Filepath,
-			NULL );
+		const bool rootMoved = relocatedDestination( created, relocated );
+		return destination.Owner->collectTree( rootMoved ? relocated : destination.Info.Filepath,
+											   NULL ) ||
+			   ( !rootMoved && departedTree( created, NULL ) );
 	};
 	std::vector<bool> comparedTrees;
 	// A destination can install an arriving directory, then rescan it again in this pass.
@@ -1099,10 +1137,6 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 		moves.MoveOf[created] = created;
 		moves.SourceOf[created] = deleted;
 		hasMove = true;
-		// Its source is inside a moved directory: when that move is reported first, the
-		// listener knows the entry where it put it, wherever the entry went from there.
-		if ( Moves::None != enclosingSource )
-			moves.Within[created] = enclosingSource;
 
 		if ( source.Info.isDirectory() ) {
 			firstArrival = std::min( firstArrival, created );
@@ -1118,6 +1152,19 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 			}
 		}
 	}
+
+	// A move whose source is inside a moved directory: when that move is reported first, the
+	// listener knows the entry where it put it, wherever the entry went from there. Found once
+	// every directory move is known: the pairs go by destination path, and the move enclosing
+	// a source can come after it.
+	if ( !movedSources.empty() )
+		for ( size_t i = 0; i < mEvents.size(); i++ )
+			if ( moves.MoveOf[i] == i ) {
+				const size_t enclosing =
+					enclosingMove( movedSources, mEvents[moves.SourceOf[i]].Info.Filepath );
+				if ( Moves::None != enclosing && enclosing != i )
+					moves.Within[i] = enclosing;
+			}
 
 	// The Deletes and Adds inside the moved directories, by the deepest one, each directory
 	// looked up once.
@@ -1339,6 +1386,15 @@ struct TreeSide {
 			return a->Filepath.compare( length, std::string::npos, b->Filepath, length,
 										std::string::npos ) < 0;
 		} );
+	}
+
+	/// Whether the side has an entry of the same identity and kind. Needs index().
+	bool has( const TreeEntry& key ) const {
+		auto it = std::lower_bound( ById.begin(), ById.end(), key,
+									[]( const TreeEntry& entry, const TreeEntry& value ) {
+										return entry.before( value );
+									} );
+		return it != ById.end() && it->sameEntry( key );
 	}
 
 	/// @return The entry at a path below the root, or NULL.
@@ -1769,6 +1825,11 @@ class FileActionBatch::SourceHistory {
 			return;
 		const size_t end = directoryLength( path );
 		const size_t slash = path.rfind( FileSystem::getOSSlash(), end - 1 );
+		// Below a directory erased already, as the generic backend reports a directory's Delete
+		// before those inside it: gone with it. Creating the parent would bring it back, as a
+		// directory the comparison then reports deleted again.
+		if ( Removed == find( path, slash, false ) )
+			return;
 		const int parent = find( path, slash, true );
 		if ( parent < 0 )
 			return;
@@ -2572,11 +2633,25 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 			for ( size_t h : held->second )
 				superseded[mHeld[h].Info.identity()] = h;
 		after.ById.reserve( destinationTree.size() );
-		for ( const FileInfo* entry : destinationTree )
-			if ( entry->Inode != 0 && inside( *entry, destinationRoot, after.RootLength ) &&
-				 !reportedSeparately( *entry, after.RootLength, sourceRoot, before.RootLength ) &&
-				 !carried( carriedIn, entry->Filepath ) )
+		// The entries that leave the tree on moves of their own, from where they are in it:
+		// unless the tree's source had them too, the listener was never told of them.
+		std::vector<std::pair<const FileInfo*, size_t>>& leavingFromTree = mScratch.LeavingFromTree;
+		leavingFromTree.clear();
+		for ( const FileInfo* entry : destinationTree ) {
+			if ( entry->Inode == 0 || !inside( *entry, destinationRoot, after.RootLength ) ||
+				 carried( carriedIn, entry->Filepath ) )
+				continue;
+			if ( !reportedSeparately( *entry, after.RootLength, sourceRoot, before.RootLength ) ) {
 				after.ById.push_back( { entry->identity(), entry } );
+				continue;
+			}
+			const size_t own = movedOnTheirOwn.find( entry->identity() )->second;
+			const std::string& from = mEvents[moves.SourceOf[own]].Info.Filepath;
+			const size_t length = directoryLength( entry->Filepath );
+			if ( length == directoryLength( from ) &&
+				 0 == entry->Filepath.compare( 0, length, from, 0, length ) )
+				leavingFromTree.emplace_back( entry, own );
+		}
 		before.index();
 		after.index();
 		if ( history ) {
@@ -2634,6 +2709,10 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 				history->clear();
 			}
 		}
+		// Delivered as an Add where it went: its source is a path the listener never had.
+		for ( const auto& leaving : leavingFromTree )
+			if ( !before.has( { leaving.first->identity(), leaving.first } ) )
+				mEvents[moves.SourceOf[leaving.second]].Superseded = true;
 		for ( Event* added : unpairedDirectories ) {
 			const FileIdentity identity = added->Info.identity();
 			if ( before.directory( identity ) && !after.directory( identity ) )

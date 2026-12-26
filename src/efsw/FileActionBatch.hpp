@@ -361,6 +361,8 @@ class FileActionBatch {
 		// holdMoveSources().
 		std::unordered_map<std::string, size_t> LeftDirectories;
 		std::vector<HoldLink> HoldLinks;
+		// reconcileTrees().
+		std::vector<std::pair<const FileInfo*, size_t>> LeavingFromTree;
 		// matchMoves().
 		std::unordered_map<std::string, std::vector<size_t>> AddsAt;
 		std::unordered_set<std::string> StayingDirectories;
@@ -486,6 +488,12 @@ class FileActionBatch {
 	/// watch collected inside it since are undone, since they are reported after its Moved event.
 	/// @return False when the destination does not watch inside the directory.
 	bool destinationTree( size_t move, std::vector<const FileInfo*>& entries );
+
+	/// The tree of a move's destination that left its watch again in the pass, after it was
+	/// scanned there: the watch reported a Delete of the directory, and of each entry in it.
+	/// Appends those entries when given somewhere to.
+	/// @return Whether the destination's watch reported the directory leaving.
+	bool departedTree( size_t move, std::vector<const FileInfo*>* entries );
 
 	/// Follows native directory renames since a held arrival, including its ancestors.
 	/// Uses the delivery rename index before delivery starts; false leaves directory untouched.
