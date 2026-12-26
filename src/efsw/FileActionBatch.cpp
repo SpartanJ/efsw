@@ -33,6 +33,7 @@ FileActionBatch::Event::Event( WatchID watchid, const std::string& directory,
 	ActionType( action ),
 	ArrivalChange( false ),
 	Released( false ),
+	Untracked( false ),
 	OldFilename( oldFilename ),
 	Info( fileInfo ),
 	Listener( listener ),
@@ -50,6 +51,11 @@ void FileActionBatch::releaseScratch( size_t events ) {
 	mMoves = Moves();
 	std::vector<Event>().swap( mEvents );
 	mLargestPass = events;
+}
+
+void FileActionBatch::markUntracked() {
+	if ( !mEvents.empty() )
+		mEvents.back().Untracked = true;
 }
 
 void FileActionBatch::add( WatchID watchid, const std::string& directory,
@@ -570,15 +576,21 @@ bool FileActionBatch::holdMoveSources( const Moves& moves ) {
 	std::vector<Event>& kept = mScratch.Events;
 	kept.clear();
 	kept.reserve( mEvents.size() );
+	// The released events kept stay first: count them, positions below change.
+	size_t keptReleased = 0;
 	for ( size_t i = 0; i < mEvents.size(); i++ ) {
 		size_t move = moves.MoveOf[i];
 		if ( inHeldRange( move == Moves::None ? i : move ) &&
 			 !( Moves::None != move && move != i && Actions::Delete == mEvents[i].ActionType &&
 				inStayingDirectory( mEvents[i].Info.Filepath ) ) )
 			mHeld.push_back( std::move( mEvents[i] ) );
-		else
+		else {
+			if ( i < mPassReleased )
+				keptReleased++;
 			kept.push_back( std::move( mEvents[i] ) );
+		}
 	}
+	mPassReleased = keptReleased;
 	mEvents.swap( kept );
 	kept.clear();
 	return true;
@@ -974,8 +986,8 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 	// before the moves nested in it are considered. Then the rest, in collection order.
 	std::vector<std::pair<size_t, size_t>>& pairs = mScratch.Pairs;
 	pairs.clear();
-	candidates.forEach( [&pairs]( const Candidates& identity ) {
-		if ( identity.Added == 1 && identity.Deleted == 1 )
+	candidates.forEach( [&]( const Candidates& identity ) {
+		if ( identity.Added == 1 && identity.Deleted == 1 && !mEvents[identity.Removed].Untracked )
 			pairs.emplace_back( identity.Created, identity.Removed );
 	} );
 	std::sort( pairs.begin(), pairs.end(),
@@ -1987,8 +1999,14 @@ class FileActionBatch::TreePlanner {
 	}
 
 	int directoryNode( const FileInfo* entry, bool before ) {
-		if ( entry->Inode != 0 )
-			return directoryNode( entry->identity() );
+		if ( entry->Inode != 0 ) {
+			// A tree can list a directory twice, from snapshots taken at different moments: the
+			// node is the one entry its side keeps, any other listing is an entry of its own.
+			const int index = directoryNode( entry->identity() );
+			const FileInfo* kept = before ? mNodes[index].Before : mNodes[index].After;
+			if ( NULL == kept || kept == entry )
+				return index;
+		}
 		auto found = mUnknownDirectories.find( entry );
 		if ( found != mUnknownDirectories.end() )
 			return found->second;
@@ -2540,6 +2558,31 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 			return matches( mEvents[own->second].Info.Filepath ) ||
 				   matches( mEvents[moves.SourceOf[own->second]].Info.Filepath );
 		};
+		// The entries still in the destination's tree where this move put them, that leave it on
+		// moves of their own: the destination's watch has not reported them gone, and will on a
+		// later scan. Compared where they are, their moves are Adds where they went: a Delete now
+		// and the watch's later would report them gone twice.
+		std::unordered_set<size_t>& staying = mScratch.Staying;
+		staying.clear();
+		for ( const FileInfo* entry : destinationTree ) {
+			if ( entry->Inode == 0 || !inside( *entry, destinationRoot, after.RootLength ) )
+				continue;
+			auto own = movedOnTheirOwn.find( entry->identity() );
+			if ( own == movedOnTheirOwn.end() ||
+				 entry->isDirectory() != mEvents[own->second].Info.isDirectory() ||
+				 ( !arrivedBefore.empty() && arrivedBefore[own->second] == move ) ||
+				 inside( mEvents[own->second].Info, destinationRoot, after.RootLength ) )
+				continue;
+			const std::string& from = mEvents[moves.SourceOf[own->second]].Info.Filepath;
+			const size_t length = directoryLength( entry->Filepath );
+			const size_t end = directoryLength( from );
+			if ( end > before.RootLength && from[before.RootLength] == FileSystem::getOSSlash() &&
+				 0 == from.compare( 0, before.RootLength, sourceRoot, 0, before.RootLength ) &&
+				 length - after.RootLength == end - before.RootLength &&
+				 0 == entry->Filepath.compare( after.RootLength, length - after.RootLength, from,
+											   before.RootLength, end - before.RootLength ) )
+				staying.insert( own->second );
+		}
 		// The entries that left the tree, by identity, with their moves; the directories among
 		// them, and those that entered it, whose trees moved with them.
 		std::unordered_map<FileIdentity, size_t, FileIdentityHash> leftTree;
@@ -2549,7 +2592,7 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 			for ( size_t own : movedTrees->second ) {
 				const FileInfo& entry = mEvents[moves.SourceOf[own]].Info;
 				leftTree[entry.identity()] = own;
-				if ( entry.isDirectory() ) {
+				if ( entry.isDirectory() && !staying.count( own ) ) {
 					const size_t end = directoryLength( entry.Filepath );
 					std::string path;
 					if ( !inside( entry, sourceRoot, before.RootLength ) &&
@@ -2646,6 +2689,10 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 				continue;
 			}
 			const size_t own = movedOnTheirOwn.find( entry->identity() )->second;
+			if ( staying.count( own ) ) {
+				after.ById.push_back( { entry->identity(), entry } );
+				continue;
+			}
 			const std::string& from = mEvents[moves.SourceOf[own]].Info.Filepath;
 			const size_t length = directoryLength( entry->Filepath );
 			if ( length == directoryLength( from ) &&
@@ -2713,6 +2760,8 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 		for ( const auto& leaving : leavingFromTree )
 			if ( !before.has( { leaving.first->identity(), leaving.first } ) )
 				mEvents[moves.SourceOf[leaving.second]].Superseded = true;
+		for ( size_t own : staying )
+			mEvents[moves.SourceOf[own]].Superseded = true;
 		for ( Event* added : unpairedDirectories ) {
 			const FileIdentity identity = added->Info.identity();
 			if ( before.directory( identity ) && !after.directory( identity ) )
@@ -3193,8 +3242,12 @@ void FileActionBatch::deliver( FileWatchListener* listener, const Moves* moves )
 				deliverEvent( listener, i );
 		} else if ( mEvents[i].Canceled || mEvents[i].Superseded ) {
 			// A move whose Add a moved tree's changes already reported: what remains of it is
-			// its source's Delete.
+			// its source's Delete. A source of the same registration before it did not wait for
+			// it, and was passed over: delivered now.
 			state[i] = MoveState::Broken;
+			const size_t source = moves->SourceOf[i];
+			if ( source < i && mEvents[source].Owner == mEvents[i].Owner && !converted[i] )
+				deliverEvent( listener, source );
 		} else {
 			state[i] = MoveState::Delivered;
 			const Event& destination = mEvents[i];
@@ -3213,23 +3266,26 @@ void FileActionBatch::deliver( FileWatchListener* listener, const Moves* moves )
 				converted[i] = true;
 			// A move inside a directory move, from where that move's Moved event put it.
 			std::string oldPath;
+			// An enclosing move delivered as an Add, or not yet, did not move the entry for the
+			// listener: the next one out may have.
 			auto enclosing = moves->Within.find( i );
+			while ( enclosing != moves->Within.end() &&
+					!( MoveState::Delivered == state[enclosing->second] &&
+					   !converted[enclosing->second] ) )
+				enclosing = moves->Within.find( enclosing->second );
 			if ( enclosing != moves->Within.end() ) {
 				const size_t outer = enclosing->second;
-				if ( MoveState::Delivered == state[outer] && !converted[outer] ) {
-					const Event& moved = mEvents[outer];
-					// Where no watch reports what is inside it, the entry arrives from outside
-					// the watched directories: an Add, its Delete is the directory's move.
-					if ( NULL != moved.Owner &&
-						 !moved.Owner->collectTree( moved.Info.Filepath, NULL ) ) {
-						converted[i] = true;
-					} else {
-						const std::string& from = mEvents[moves->SourceOf[outer]].Info.Filepath;
-						oldPath = moved.Info.Filepath.substr(
-									  0, directoryLength( moved.Info.Filepath ) ) +
-								  mEvents[moves->SourceOf[i]].Info.Filepath.substr(
-									  directoryLength( from ) );
-					}
+				const Event& moved = mEvents[outer];
+				// Where no watch reports what is inside it, the entry arrives from outside
+				// the watched directories: an Add, its Delete is the directory's move.
+				if ( NULL != moved.Owner &&
+					 !moved.Owner->collectTree( moved.Info.Filepath, NULL ) ) {
+					converted[i] = true;
+				} else {
+					const std::string& from = mEvents[moves->SourceOf[outer]].Info.Filepath;
+					oldPath =
+						moved.Info.Filepath.substr( 0, directoryLength( moved.Info.Filepath ) ) +
+						mEvents[moves->SourceOf[i]].Info.Filepath.substr( directoryLength( from ) );
 				}
 			}
 			// A rename within one directory of a watch, by the name alone, as a watch reports it.
@@ -3323,6 +3379,16 @@ void FileActionBatch::deliver( FileWatchListener* listener, const Moves* moves )
 		if ( waitingOwners > 0 ) {
 			auto queue = waiting.find( mEvents[i].Owner );
 			if ( queue != waiting.end() && !queue->second.empty() ) {
+				// The move its registration's queue waits for, as a directory's Delete waits for
+				// a move out of it to the same registration: delivered ahead of the queue, or
+				// each waits for the other.
+				if ( moves->MoveOf[i] == i &&
+					 blocker( queue->second.Events[queue->second.Front] ) == i &&
+					 Moves::None == blocker( i ) ) {
+					process( i );
+					release( i );
+					continue;
+				}
 				queue->second.Events.push_back( i );
 				continue;
 			}

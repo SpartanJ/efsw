@@ -3,6 +3,7 @@
 
 #include <efsw/FileActionBatch.hpp>
 #include <efsw/FileWatcherImpl.hpp>
+#include <unordered_set>
 
 namespace efsw {
 
@@ -34,6 +35,15 @@ class WatcherGeneric : public Watcher {
 	/// a pass collects for move pairing, they are the batch's evidence of the tree.
 	void gaveUpTree( const FileInfo& directory );
 
+	/// A directory reported added was gone before it could be watched, renamed or deleted: its
+	/// path, with a final separator, until the scans report where it went.
+	void arrivedUnwatched( const std::string& path );
+
+	/// The Delete just reported is of a directory that arrived unwatched at path: the batch
+	/// does not pair it as a move. See FileActionBatch::markUntracked().
+	/// @return Whether path had arrived unwatched.
+	bool leftUnwatched( const std::string& path );
+
 	void retire() override;
 
 	/// The watched directory was moved: every directory of the tree is now below directory.
@@ -56,6 +66,8 @@ class WatcherGeneric : public Watcher {
   protected:
 	FileActionBatch mActionBatch;
 	bool mCollectActions{ false };
+	/// See arrivedUnwatched(). Empty but for that race.
+	std::unordered_set<std::string> mUnwatchedArrivals;
 };
 
 } // namespace efsw

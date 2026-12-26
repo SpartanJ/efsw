@@ -73,6 +73,18 @@ void WatcherGeneric::gaveUpTree( const FileInfo& directory ) {
 		SharedActionBatch->addSourceTree( directory, {} );
 }
 
+void WatcherGeneric::arrivedUnwatched( const std::string& path ) {
+	mUnwatchedArrivals.insert( path );
+}
+
+bool WatcherGeneric::leftUnwatched( const std::string& path ) {
+	if ( mUnwatchedArrivals.erase( path ) == 0 )
+		return false;
+	if ( mCollectActions )
+		( SharedActionBatch ? SharedActionBatch : &mActionBatch )->markUntracked();
+	return true;
+}
+
 bool WatcherGeneric::pathInWatches( std::string path ) {
 	return DirWatch->pathInWatches( path );
 }

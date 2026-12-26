@@ -67,6 +67,11 @@ class FileActionBatch {
 	/// reported for entries of the tree are evidence too: empty when it reported one for each.
 	void addSourceTree( const FileInfo& directory, std::vector<FileInfoList> lists );
 
+	/// The event just collected is the Delete of a directory its watch listed without watching
+	/// inside it: what the listener was told of its tree is not known here. It is not paired as
+	/// a move, which would report the entries arriving with its Add as carried by it.
+	void markUntracked();
+
   protected:
 	struct Event {
 		WatchID Watch;
@@ -89,6 +94,8 @@ class FileActionBatch {
 		/// Already held by an earlier pass: distinguishes it from new changes held during
 		/// this pass when reconstructing an arriving directory's tree.
 		bool Released : 1;
+		/// See markUntracked().
+		bool Untracked : 1;
 		std::string OldFilename;
 		FileInfo Info;
 		FileWatchListener* Listener;
@@ -363,6 +370,7 @@ class FileActionBatch {
 		std::vector<HoldLink> HoldLinks;
 		// reconcileTrees().
 		std::vector<std::pair<const FileInfo*, size_t>> LeavingFromTree;
+		std::unordered_set<size_t> Staying;
 		// matchMoves().
 		std::unordered_map<std::string, std::vector<size_t>> AddsAt;
 		std::unordered_set<std::string> StayingDirectories;

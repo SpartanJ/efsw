@@ -25,6 +25,8 @@ class FakeWatch : public efsw::Watcher {
 		std::string Old;
 		/// The ID reported, when not the watch's: kqueue reports each directory with its own.
 		efsw::WatchID Id;
+		/// A directory's Delete, of one the watch listed without watching inside it.
+		bool Untracked;
 	};
 
 	efsw::FileActionBatch& Batch;
@@ -57,9 +59,12 @@ class FakeWatch : public efsw::Watcher {
 
 	void watch() override {
 		Scans++;
-		for ( const Pending& event : Next )
+		for ( const Pending& event : Next ) {
 			Batch.add( event.Id ? event.Id : ID, event.Directory, event.Filename, event.Action,
 					   event.Old, event.Info, Listener, this );
+			if ( event.Untracked )
+				Batch.markUntracked();
+		}
 		Next.clear();
 		for ( auto& tree : GiveUp )
 			Batch.addSourceTree( tree.first, std::move( tree.second ) );
@@ -3985,4 +3990,236 @@ UTEST( FileActionBatch, MoveIntoAWatchThatLosesTheDirectoryInThePassIsCompared )
 	}
 	EXPECT_EQ( 1, added );
 	EXPECT_EQ( 2, moved );
+}
+
+// A directory leaves a watch, held for a pass: its destination is not scanned yet. On the next
+// pass another watch is found with it, scanned with the directory's entry, and a file that left
+// the directory moves to a watch held for a Delete of its own: the file's Delete, released, is
+// held again with that move. The pass's released events then end before the arrival, which is
+// new: its comparison must not undo the entry its scan found, and report it deleted.
+UTEST( FileActionBatch, ArrivalAfterAReleasedSourceHeldAgainKeepsItsEntries ) {
+	START_BATCH_TEST();
+	efsw::FileInfo directory = file.make( "n63", true );
+	efsw::FileInfo entry = file.make( "n63/n38", true );
+	efsw::FileInfo leaving = file.make( "n63/f" );
+	efsw::FileInfo gone = file.make( "gone" );
+	// first is w0, the directory's destination; second is w3, its source; third is w2, where
+	// the file goes.
+	second.report( "/w3/", "n63", efsw::Actions::Delete, directory );
+	second.report( "/w3/n63/", "n38", efsw::Actions::Delete, entry );
+	second.report( "/w3/n63/", "f", efsw::Actions::Delete, leaving );
+	std::vector<efsw::FileInfoList> before( 1 );
+	before[0] = { at( entry, "/w3/n63/n38" ), at( leaving, "/w3/n63/f" ) };
+	second.GiveUp.emplace_back( at( directory, "/w3/n63" ), std::move( before ) );
+	runPass( batch, watches );
+	EXPECT_EQ( -1, listener.indexOf( efsw::Actions::Delete, "n63" ) );
+
+	first.report( "/w0/n46/", "n63", efsw::Actions::Add, directory );
+	first.report( "/w0/n46/n63/", "n38", efsw::Actions::Add, entry );
+	first.Tree = { at( entry, "/w0/n46/n63/n38" ) };
+	third.report( "/w2/", "gone", efsw::Actions::Delete, gone );
+	third.report( "/w2/n59/", "f", efsw::Actions::Add, leaving );
+	runPass( batch, watches );
+	runPass( batch, watches );
+
+	EXPECT_NE( -1, listener.indexOf( efsw::Actions::Moved, "n63" ) );
+	EXPECT_EQ( -1, listener.indexOf( efsw::Actions::Delete, "n38" ) );
+	EXPECT_EQ( -1, listener.indexOf( efsw::Actions::Add, "n38" ) );
+}
+
+// A directory moves to a non-recursive root, a directory inside it moves to another watch, and
+// a file inside that one to a third. The middle move is an Add: the root does not report what
+// is inside the outer directory. The file's move must not then name its source at the outer
+// directory's old path, which the listener was told it left: the next enclosing move, the outer
+// one, is where the listener knows it, and from a root that does not watch inside, an Add.
+UTEST( FileActionBatch, MoveInsideAMoveReportedAsAnAddFollowsTheNextEnclosingMove ) {
+	START_BATCH_TEST();
+	FakeWatch fourth( 4, batch, &listener );
+	watches.push_back( &fourth );
+	efsw::FileInfo outer = file.make( "n104", true );
+	efsw::FileInfo middle = file.make( "n104/n110", true );
+	efsw::FileInfo leaf = file.make( "n104/n110/n83" );
+	first.WatchesTrees = false;
+	first.report( "/r/", "n112", efsw::Actions::Add, outer );
+	second.report( "/r/w1/", "n104", efsw::Actions::Delete, outer );
+	second.report( "/r/w1/n104/", "n110", efsw::Actions::Delete, middle );
+	second.report( "/r/w1/n104/n110/", "n83", efsw::Actions::Delete, leaf );
+	std::vector<efsw::FileInfoList> before( 1 );
+	before[0] = { at( middle, "/r/w1/n104/n110" ), at( leaf, "/r/w1/n104/n110/n83" ) };
+	second.GiveUp.emplace_back( at( outer, "/r/w1/n104" ), std::move( before ) );
+	third.report( "/r/w0/n48/", "n110", efsw::Actions::Add, middle );
+	third.Tree = { at( middle, "/r/w0/n48/n110" ) };
+	fourth.report( "/r/w2/n101/", "n114", efsw::Actions::Add, leaf );
+	runPass( batch, watches );
+
+	EXPECT_NE( -1, listener.indexOf( efsw::Actions::Moved, "n112" ) );
+	for ( const auto& event : listener.getEvents() )
+		if ( std::get<1>( event ) == "n114" && std::get<0>( event ) == efsw::Actions::Moved )
+			EXPECT_EQ( std::string::npos, std::get<2>( event ).find( "n104" ) );
+	EXPECT_TRUE( listener.indexOf( efsw::Actions::Moved, "n114" ) != -1 ||
+				 listener.indexOf( efsw::Actions::Add, "n114" ) != -1 );
+}
+
+// A directory moves into a watch, which scans it with its file, and the file moves on to another
+// watch in the same pass. The destination watch has not seen the file leave: it reports its
+// Delete on its next scan. The listener must be told the file is gone once, not by the moved
+// tree's comparison too.
+UTEST( FileActionBatch, EntryLeavingAMovedTreeItsDestinationStillHasIsDeletedOnce ) {
+	START_BATCH_TEST();
+	efsw::FileInfo directory = file.make( "n26", true );
+	efsw::FileInfo leaving = file.make( "n26/n86" );
+	// first is w2, the directory's destination; second is w3, its source; third is w0, where
+	// the file goes.
+	first.report( "/w2/", "n26", efsw::Actions::Add, directory );
+	first.Tree = { at( leaving, "/w2/n26/n86" ) };
+	second.report( "/w3/n81/", "n26", efsw::Actions::Delete, directory );
+	second.report( "/w3/n81/n26/", "n86", efsw::Actions::Delete, leaving );
+	std::vector<efsw::FileInfoList> before( 1 );
+	before[0] = { at( leaving, "/w3/n81/n26/n86" ) };
+	second.GiveUp.emplace_back( at( directory, "/w3/n81/n26" ), std::move( before ) );
+	third.report( "/w0/n96/", "n86", efsw::Actions::Add, leaving );
+	runPass( batch, watches );
+
+	first.Tree.clear();
+	first.report( "/w2/n26/", "n86", efsw::Actions::Delete, leaving );
+	runPass( batch, watches );
+
+	EXPECT_NE( -1, listener.indexOf( efsw::Actions::Moved, "n26" ) );
+	int deletes = 0;
+	for ( const auto& event : listener.getEvents() )
+		if ( std::get<1>( event ) == "n86" && std::get<0>( event ) == efsw::Actions::Delete )
+			deletes++;
+	EXPECT_EQ( 1, deletes );
+	EXPECT_NE( -1, listener.indexOf( efsw::Actions::Add, "n86" ) );
+}
+
+// The same with a directory: its contents are compared where they are too, and go with its
+// Add where it went.
+UTEST( FileActionBatch, DirectoryLeavingAMovedTreeItsDestinationStillHasIsDeletedOnce ) {
+	START_BATCH_TEST();
+	efsw::FileInfo directory = file.make( "n26", true );
+	efsw::FileInfo leaving = file.make( "n26/n86", true );
+	efsw::FileInfo inner = file.make( "n26/n86/c" );
+	first.report( "/w2/", "n26", efsw::Actions::Add, directory );
+	first.Tree = { at( leaving, "/w2/n26/n86" ), at( inner, "/w2/n26/n86/c" ) };
+	second.report( "/w3/n81/", "n26", efsw::Actions::Delete, directory );
+	second.report( "/w3/n81/n26/", "n86", efsw::Actions::Delete, leaving );
+	second.report( "/w3/n81/n26/n86/", "c", efsw::Actions::Delete, inner );
+	std::vector<efsw::FileInfoList> before( 1 );
+	before[0] = { at( leaving, "/w3/n81/n26/n86" ), at( inner, "/w3/n81/n26/n86/c" ) };
+	second.GiveUp.emplace_back( at( directory, "/w3/n81/n26" ), std::move( before ) );
+	third.report( "/w0/n96/", "n86", efsw::Actions::Add, leaving );
+	third.Tree = { at( inner, "/w0/n96/n86/c" ) };
+	runPass( batch, watches );
+
+	first.Tree.clear();
+	first.report( "/w2/n26/", "n86", efsw::Actions::Delete, leaving );
+	first.report( "/w2/n26/n86/", "c", efsw::Actions::Delete, inner );
+	runPass( batch, watches );
+
+	EXPECT_NE( -1, listener.indexOf( efsw::Actions::Moved, "n26" ) );
+	int deletes = 0, innerDeletes = 0, innerAdds = 0;
+	for ( const auto& event : listener.getEvents() ) {
+		deletes += std::get<1>( event ) == "n86" && std::get<0>( event ) == efsw::Actions::Delete;
+		innerDeletes +=
+			std::get<1>( event ) == "c" && std::get<0>( event ) == efsw::Actions::Delete;
+		innerAdds += std::get<1>( event ) == "c" && std::get<0>( event ) == efsw::Actions::Add;
+	}
+	EXPECT_EQ( 1, deletes );
+	EXPECT_LE( innerDeletes, 1 );
+	EXPECT_LE( innerAdds, 1 );
+	EXPECT_NE( -1, listener.indexOf( efsw::Actions::Add, "n86" ) );
+}
+
+// A directory moves into a watch, and a directory of that watch moves into it, the move held
+// with the watch by an unrelated Delete before it. The arrival's comparison reports the held
+// move's destination as created with the tree: the move that remains is its source's Delete,
+// delivered on the next pass, not dropped with its superseded destination.
+UTEST( FileActionBatch, HeldMoveIntoAComparedTreeKeepsItsSourceDelete ) {
+	START_BATCH_TEST();
+	efsw::FileInfo arrived = file.make( "n169", true );
+	efsw::FileInfo renamed = file.make( "n80", true );
+	efsw::FileInfo gone = file.make( "n76", true );
+	// first is w2, the arrival's source; second is w3, its destination.
+	first.report( "/w2/", "n93", efsw::Actions::Delete, arrived );
+	first.GiveUp.emplace_back( at( arrived, "/w2/n93" ), std::vector<efsw::FileInfoList>( 1 ) );
+	second.report( "/w3/", "n169", efsw::Actions::Add, arrived );
+	second.report( "/w3/d/", "n76", efsw::Actions::Delete, gone );
+	second.report( "/w3/d/n51/", "n80", efsw::Actions::Delete, renamed );
+	second.report( "/w3/n169/", "n176", efsw::Actions::Add, renamed );
+	second.Tree = { at( renamed, "/w3/n169/n176" ) };
+	runPass( batch, watches );
+	runPass( batch, watches );
+	runPass( batch, watches );
+
+	EXPECT_NE( -1, listener.indexOf( efsw::Actions::Moved, "n169" ) );
+	// The listener had n80: either it moved to n176, or it is deleted and n176 added.
+	const bool moved = -1 != listener.indexOf( efsw::Actions::Moved, "n176" );
+	EXPECT_TRUE( moved || -1 != listener.indexOf( efsw::Actions::Delete, "n80" ) );
+	EXPECT_TRUE( moved || -1 != listener.indexOf( efsw::Actions::Add, "n176" ) );
+}
+
+// A file moves out of a directory to another place in the same watch, and the directory is
+// deleted: its Delete waits for the move, and the move's destination, reported after it by the
+// same watch, must not wait behind it in turn. The move comes first, from where the listener
+// knows the file.
+UTEST( FileActionBatch, MoveOutOfADeletedDirectoryInOneWatchPrecedesItsDelete ) {
+	START_BATCH_TEST();
+	(void)watches;
+	efsw::FileInfo directory = file.make( "d", true );
+	efsw::FileInfo moved = file.make( "d/f" );
+	first.report( "/w3/d/", "f", efsw::Actions::Delete, moved );
+	first.report( "/w3/", "d", efsw::Actions::Delete, directory );
+	first.report( "/w3/n15/", "f", efsw::Actions::Add, moved );
+	runPass( batch, { &first } );
+
+	const int deleted = listener.indexOf( efsw::Actions::Delete, "d" );
+	const int move = listener.indexOf( efsw::Actions::Moved, "f" );
+	EXPECT_NE( -1, deleted );
+	if ( move != -1 )
+		EXPECT_LT( move, deleted );
+	else
+		EXPECT_NE( -1, listener.indexOf( efsw::Actions::Add, "f" ) );
+}
+
+// A directory moves within a tree, and a scan sees it arrive before its old parent's watch,
+// whose directory was renamed meanwhile, sees it leave: the source's tree lists it at both
+// places. The tree moves to another watch, which sees it once: the listener, told of both, is
+// told the stale one is gone.
+UTEST( FileActionBatch, MovedTreeListingADirectoryTwiceDeletesTheStaleOne ) {
+	const PlainTree before{ { at( { "n24" } ), { id( 2 ), true } },
+							{ at( { "n24", "d" } ), { id( 4 ), true } },
+							{ at( { "n24", "d", "n48" } ), { id( 5 ), true } },
+							{ at( { "n24", "n21" } ), { id( 3 ), true } },
+							{ at( { "n24", "n21", "d" } ), { id( 4 ), true } },
+							{ at( { "n24", "n21", "d", "n48" } ), { id( 5 ), true } } };
+	const PlainTree after{ { at( { "n82" } ), { id( 2 ), true } },
+						   { at( { "n82", "d" } ), { id( 4 ), true } },
+						   { at( { "n82", "d", "n48" } ), { id( 5 ), true } },
+						   { at( { "n82", "n21" } ), { id( 3 ), true } } };
+	checkReplay( before, after, utest_result, "directory listed twice" );
+}
+
+// A directory arrives in a watch and is renamed to another parent before the watch watches it:
+// the listener was told of it, and of what moved in with it, but the watch never saw inside it.
+// Its Delete and its Add elsewhere must not pair as a move, which would report the entries the
+// new place has as carried with it: the listener is told it left, then of what arrived.
+UTEST( FileActionBatch, UntrackedDirectoryIsNotPairedAsAMove ) {
+	START_BATCH_TEST();
+	(void)watches;
+	efsw::FileInfo directory = file.make( "n104", true );
+	efsw::FileInfo arrived = file.make( "n104/n5" );
+	first.report( "/w0/n33/n30/", "n104", efsw::Actions::Delete, directory );
+	first.Next.back().Untracked = true;
+	first.report( "/w0/n33/n23/n66/", "n104", efsw::Actions::Add, directory );
+	first.report( "/w0/n33/n23/n66/n104/", "n5", efsw::Actions::Add, arrived );
+	first.Tree = { at( arrived, "/w0/n33/n23/n66/n104/n5" ) };
+	runPass( batch, { &first } );
+
+	EXPECT_EQ( -1, listener.indexOf( efsw::Actions::Moved, "n104" ) );
+	const int deleted = listener.indexOf( efsw::Actions::Delete, "n104" );
+	const int added = listener.indexOf( efsw::Actions::Add, "n104" );
+	EXPECT_NE( -1, deleted );
+	EXPECT_LT( deleted, added );
+	EXPECT_LT( added, listener.indexOf( efsw::Actions::Add, "n5" ) );
 }

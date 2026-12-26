@@ -75,6 +75,31 @@ UTEST( GenericSnapshotRaces, RenamedArrivalStillReportsAddBeforeMove ) {
 	removeDirectory( root );
 }
 
+// A recursive watch has a directory in its snapshot without watching inside it: here another
+// registration watches it, as when a scan finds an arrival renamed before it is watched. Renamed
+// out of that registration's path, the directory must be watched at its new name, or nothing
+// that happens inside it is reported.
+UTEST( GenericSnapshotRaces, RenamedUnwatchedDirectoryIsWatchedAtItsNewName ) {
+	const std::string root = getTemporaryDirectory() + "_generic_unwatched_renamed";
+	ASSERT_TRUE( createDirectory( root ) );
+	TestListener listener, other;
+	{
+		efsw::FileWatcher owner( true );
+		efsw::FileWatcherGeneric backend( &owner, 100 );
+		efsw::WatcherGeneric watch( 1, root, &listener, &backend, true );
+		ASSERT_TRUE( createDirectory( root + "/arrival" ) );
+		ASSERT_TRUE( backend.addWatch( root + "/arrival", &other, false, {} ) > 0 );
+		watch.watch();
+		ASSERT_TRUE( renameFile( root + "/arrival", root + "/renamed" ) );
+		watch.watch();
+		EXPECT_NE( -1, listener.indexOf( efsw::Actions::Moved, "renamed" ) );
+		ASSERT_TRUE( createFile( root + "/renamed/inside", "x" ) );
+		watch.watch();
+		EXPECT_NE( -1, listener.indexOf( efsw::Actions::Add, "inside" ) );
+	}
+	removeDirectory( root );
+}
+
 // Scan the intermediate registration before the file reaches the arriving tree. Its matched
 // move reports the intermediate path, not the different one that the tree's first scan saves.
 UTEST( GenericSnapshotRaces, FilePassesThroughAnotherWatchBeforeEnteringAnArrivingTree ) {
