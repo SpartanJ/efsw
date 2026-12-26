@@ -281,8 +281,11 @@ void FileWatcherInotify::removeWatchLocked( WatcherInotify* watch, bool skipInot
 	// otherwise their Parent chain would point to a deleted watch. The subtree is walked
 	// through the child links, so the cost does not depend on the other watched directories.
 	std::vector<WatcherInotify*> subtree( 1, watch );
-	for ( size_t i = 0; i < subtree.size(); i++ )
-		subtree.insert( subtree.end(), subtree[i]->Children.begin(), subtree[i]->Children.end() );
+	for ( size_t i = 0; i < subtree.size(); i++ ) {
+		// One child at a time: GCC 13 reports a false -Wstringop-overflow for a range insert here.
+		for ( WatcherInotify* child : subtree[i]->Children )
+			subtree.push_back( child );
+	}
 
 	unregisterWatchLocked( watch, skipInotifyRemove );
 	for ( size_t i = 1; i < subtree.size(); i++ )
@@ -544,8 +547,8 @@ void FileWatcherInotify::run() {
 	// registrations pair only when both opted in.
 	auto canPair = []( const WatcherInotify* source, const WatcherInotify* destination ) {
 		if ( source->ID == destination->ID )
-			return source == destination || ( source->reportCrossDirectoryMoves &&
-											  destination->reportCrossDirectoryMoves );
+			return source == destination ||
+				   ( source->reportCrossDirectoryMoves && destination->reportCrossDirectoryMoves );
 		return source->reportCrossDirectoryMoves && destination->reportCrossDirectoryMoves;
 	};
 
@@ -619,9 +622,9 @@ void FileWatcherInotify::run() {
 							if ( owners[s]->Removed )
 								continue;
 							if ( partners[s] )
-								pendingMoves.emplace( event.cookie,
-													  PendingMove{ owners[s], partners[s],
-																   event.filename } );
+								pendingMoves.emplace(
+									event.cookie,
+									PendingMove{ owners[s], partners[s], event.filename } );
 							else
 								emitMovedOutside( owners[s], event.filename, event.mask );
 						}
@@ -635,10 +638,10 @@ void FileWatcherInotify::run() {
 						for ( WatcherInotify* owner : owners ) {
 							if ( owner->Removed )
 								continue;
-							auto move = std::find_if(
-								moves.begin(), moves.end(), [owner]( const PendingMove& pending ) {
-									return pending.destination == owner;
-								} );
+							auto move = std::find_if( moves.begin(), moves.end(),
+													  [owner]( const PendingMove& pending ) {
+														  return pending.destination == owner;
+													  } );
 							if ( move == moves.end() || move->source->Removed ) {
 								handleAction( owner, event.filename, event.mask );
 								continue;
@@ -678,7 +681,6 @@ void FileWatcherInotify::run() {
 						}
 					}
 				}
-
 			}
 		}
 
