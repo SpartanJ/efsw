@@ -310,8 +310,12 @@ void WatcherKqueue::rescan() {
 	efDEBUG( "rescan(): Rescanning: %s\n", Directory.c_str() );
 
 	if ( !FileSystem::isDirectory( Directory ) ) {
+		// Gone from its path: renamed with a directory above it, whose scan comes later and
+		// moves this watch, or deleted. What changed in it is scanned at its new path then.
+		mRescanAtNewPath = true;
 		return;
 	}
+	mRescanAtNewPath = false;
 
 	DirectorySnapshotDiff Diff = mDirSnap.scan();
 
@@ -622,6 +626,19 @@ void WatcherKqueue::moveDirectory( std::string oldPath, std::string newPath,
 	if ( emitEvents ) {
 		handleFolderAction( newPath, efsw::Actions::Moved, oldPath, fileInfo );
 	}
+
+	// After the move is reported, the changes its watches could not scan at their old paths.
+	if ( WatcherKqueue* moved = dynamic_cast<WatcherKqueue*>( watch ) )
+		moved->rescanAtNewPaths();
+}
+
+void WatcherKqueue::rescanAtNewPaths() {
+	if ( mRescanAtNewPath )
+		rescan();
+	// Parents first: a rescan can add and remove the watches below it.
+	for ( auto& child : mWatches )
+		if ( WatcherKqueue* watch = dynamic_cast<WatcherKqueue*>( child.second ) )
+			watch->rescanAtNewPaths();
 }
 
 WatchID WatcherKqueue::addWatch( const std::string& directory, FileWatchListener* watcher,
