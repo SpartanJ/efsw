@@ -619,6 +619,16 @@ bool FileActionBatch::holdMoveSources( const Moves& moves ) {
 			worklist.push_back( owner );
 		}
 	}
+	// A directory whose Delete was released from the previous pass, its move not held again,
+	// stays too: a move out of it falls apart, its source delivered with the directory.
+	for ( size_t i = 0; i < mReleased && i < mEvents.size(); i++ ) {
+		const Event& event = mEvents[i];
+		const size_t move = moves.MoveOf[i];
+		if ( Actions::Delete == event.ActionType && event.Info.isDirectory() &&
+			 !inHeldRange( Moves::None == move ? i : move ) )
+			stayingDirectories.insert(
+				event.Info.Filepath.substr( 0, directoryLength( event.Info.Filepath ) ) );
+	}
 	// A complete move follows its destination, where its Moved event is delivered. Held, it
 	// still pairs on the next pass. A released event can be held once more this way, but
 	// not after: its destination is then released too.
