@@ -4582,3 +4582,31 @@ UTEST( FileActionBatch, ChangesFoundBeforeADirectoryLeftPrecedeItsMove ) {
 	EXPECT_TRUE( expected == replay.Paths );
 	EXPECT_TRUE( replay.Errors.empty() );
 }
+
+// An entry renamed between its listing and the look at its identity is reported without one. When
+// the directory holding it moves to another watch, its Delete is part of that move: the tree's
+// comparison still reports it deleted, though it cannot know where it went.
+UTEST( FileActionBatch, EntryWithoutIdentityLeavingWithAMovedTreeIsReportedDeleted ) {
+	START_BATCH_TEST();
+	efsw::FileInfo tree = file.make( "t", true );
+	efsw::FileInfo kept = file.make( "t/kept" );
+	efsw::FileInfo unknown( "/nowhere/x" );
+	ASSERT_EQ( 0u, (unsigned)unknown.Inode );
+	ReplayListener replay;
+	FakeWatch destination( 4, batch, &replay );
+	FakeWatch source( 5, batch, &replay );
+	replay.Paths = { "/w3/t", "/w3/t/kept" };
+	source.report( "/w3/t/", "x", efsw::Actions::Add, at( unknown, "/w3/t/x" ) );
+	runPass( batch, { &destination, &source } );
+	destination.Tree = { at( kept, "/w1/t/kept" ) };
+	destination.report( "/w1/", "t", efsw::Actions::Add, at( tree, "/w1/t" ) );
+	source.report( "/w3/", "t", efsw::Actions::Delete, at( tree, "/w3/t" ) );
+	source.GiveUp.emplace_back( at( tree, "/w3/t" ), std::vector<efsw::FileInfoList>() );
+	source.report( "/w3/t/", "kept", efsw::Actions::Delete, at( kept, "/w3/t/kept" ) );
+	source.report( "/w3/t/", "x", efsw::Actions::Delete, at( unknown, "/w3/t/x" ) );
+	for ( int pass = 0; pass < 3; pass++ )
+		runPass( batch, { &destination, &source } );
+	const std::set<std::string> expected = { "/w1/t", "/w1/t/kept" };
+	EXPECT_TRUE( expected == replay.Paths );
+	EXPECT_TRUE( replay.Errors.empty() );
+}

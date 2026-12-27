@@ -2776,10 +2776,12 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 				  ++entry )
 				addBefore( **entry );
 		}
+		// Known to the listener even without an identity, which a watch can miss when the entry
+		// is renamed while it is listed: the comparison reports it deleted.
 		auto deletes = claimed.find( move );
 		if ( deletes != claimed.end() )
 			for ( size_t i : deletes->second )
-				addBefore( mEvents[i].Info );
+				addBefore( mEvents[i].Info, true );
 		// A generic watch reported the Delete of an entry that left: the move of its own paired
 		// it, so the tree's move did not claim it.
 		for ( const auto& left : leftTree )
