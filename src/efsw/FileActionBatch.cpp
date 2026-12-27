@@ -513,6 +513,38 @@ bool FileActionBatch::holdMoveSources( const Moves& moves ) {
 				links.push_back( { mEvents[move].Owner, move, directory->second } );
 		}
 	}
+	// A move is held with the earlier events of its source's watch that change the entry, or
+	// what is inside it: delivered now, its Moved event would have taken them away from the
+	// path they name. Unrelated held events do not hold it.
+	leftDirectories.clear();
+	for ( size_t i = mReleased; i < mEvents.size(); i++ ) {
+		const size_t move = moves.MoveOf[i];
+		if ( Actions::Delete != mEvents[i].ActionType || Moves::None == move || move == i ||
+			 move < mReleased || moves.SourceOf[move] != i || NULL == mEvents[i].Owner ||
+			 NULL == mEvents[move].Owner )
+			continue;
+		const std::string& path = mEvents[i].Info.Filepath;
+		leftDirectories.emplace( path.substr( 0, directoryLength( path ) ), i );
+	}
+	if ( !leftDirectories.empty() ) {
+		for ( size_t j = mReleased; j < mEvents.size(); j++ ) {
+			const Event& event = mEvents[j];
+			if ( NULL == event.Owner )
+				continue;
+			const std::string& path = event.Info.Filepath;
+			const size_t length = directoryLength( path );
+			for ( size_t end = length; end != std::string::npos && end > 0;
+				  end = path.rfind( FileSystem::getOSSlash(), end - 1 ) ) {
+				auto source = leftDirectories.find( path.substr( 0, end ) );
+				if ( source == leftDirectories.end() )
+					continue;
+				const size_t i = source->second;
+				if ( j < i && event.Owner == mEvents[i].Owner &&
+					 moves.MoveOf[j] != moves.MoveOf[i] )
+					links.push_back( { event.Owner, j, moves.MoveOf[i] } );
+			}
+		}
+	}
 	// An incoming move (or a Modified) can precede its new parent's Add in scan order. If
 	// holding another watch holds that parent, hold these earlier events with it too. Reuse
 	// the source-directory index now that its links have been built; none point into the map.

@@ -236,3 +236,50 @@ UTEST( GenericSnapshotRaces, EntryMovedInsideAHeldArrivingTreeIsReportedWhereItW
 	EXPECT_TRUE( expected == listener.Paths );
 	removeDirectory( root );
 }
+
+// A watch's events are held to the next pass from a Delete collected after another watch was
+// scanned, among them a change inside a directory that then leaves for another watch, scanned
+// later. The directory's move must not be delivered before the held changes inside it: they
+// would name a path the listener was told had moved.
+UTEST( GenericSnapshotRaces, DirectoryMoveWaitsForHeldChangesInsideIt ) {
+	const std::string root = getTemporaryDirectory() + "_generic_held_source";
+	for ( const std::string& dir :
+		  { root, root + "/first", root + "/source", root + "/destination", root + "/source/d" } )
+		ASSERT_TRUE( createDirectory( dir ) );
+	ASSERT_TRUE( createFile( root + "/source/gone", "x" ) );
+	GenericReplayListener listener;
+	{
+		efsw::FileWatcher owner( true );
+		efsw::FileWatcherGeneric backend( &owner, 100 );
+		efsw::FileActionBatch batch;
+		efsw::WatcherGeneric first( 1, root + "/first", &listener, &backend, true, true );
+		efsw::WatcherGeneric source( 2, root + "/source", &listener, &backend, true, true );
+		efsw::WatcherGeneric destination( 3, root + "/destination", &listener, &backend, true,
+										  true );
+		std::vector<efsw::WatcherGeneric*> watches{ &first, &source, &destination };
+		for ( auto* watch : watches )
+			watch->SharedActionBatch = &batch;
+		auto scan = [&]( efsw::WatcherGeneric& watch ) {
+			watch.watch();
+			batch.scanned( &watch );
+		};
+		listener.Paths = { root + "/source/d", root + "/source/gone" };
+		ASSERT_EQ( 0, std::remove( ( root + "/source/gone" ).c_str() ) );
+		ASSERT_TRUE( createFile( root + "/source/d/new", "x" ) );
+		batch.beginPass();
+		scan( first );
+		scan( source );
+		ASSERT_TRUE( renameFile( root + "/source/d", root + "/destination/d" ) );
+		scan( destination );
+		batch.finishPass();
+		for ( int i = 0; i < 3; i++ ) {
+			batch.beginPass();
+			for ( auto* watch : watches )
+				scan( *watch );
+			batch.finishPass();
+		}
+	}
+	const std::set<std::string> expected = { root + "/destination/d", root + "/destination/d/new" };
+	EXPECT_TRUE( expected == listener.Paths );
+	removeDirectory( root );
+}
