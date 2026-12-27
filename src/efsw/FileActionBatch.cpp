@@ -3314,11 +3314,34 @@ void FileActionBatch::deliver( FileWatchListener* listener, const Moves* moves )
 		// registration delivered since, later than it, renamed a directory holding it.
 		if ( source.Released ) {
 			const size_t at = static_cast<size_t>( &source - mEvents.data() );
+			auto sameRegistration = [&]( const Event& rename ) {
+				return rename.Owner || source.Owner ? rename.Owner == source.Owner
+													: rename.Watch == source.Watch;
+			};
+			// The renames of its registration held with it, earlier than it, not delivered yet:
+			// it has their names, still unknown. Undone, latest first.
+			for ( size_t k = renames.size(); k-- > 0; ) {
+				const size_t r = renames[k];
+				const Event& rename = mEvents[r];
+				if ( r >= at || renamed[r] || rename.OldFilename.empty() ||
+					 !sameRegistration( rename ) )
+					continue;
+				const std::string& to = rename.Info.Filepath;
+				const size_t length = directoryLength( to );
+				if ( path.size() > length && 0 == path.compare( 0, length, to, 0, length ) &&
+					 path[length] == FileSystem::getOSSlash() ) {
+					std::string from( rename.OldFilename[0] == FileSystem::getOSSlash()
+										  ? rename.OldFilename
+										  : FileSystem::pathRemoveFileName( to ) +
+												rename.OldFilename );
+					from.resize( directoryLength( from ) );
+					path.replace( 0, length, from );
+				}
+			}
 			for ( size_t r : renames ) {
 				const Event& rename = mEvents[r];
 				if ( r <= at || !renamed[r] || rename.OldFilename.empty() ||
-					 ( rename.Owner || source.Owner ? rename.Owner != source.Owner
-													: rename.Watch != source.Watch ) )
+					 !sameRegistration( rename ) )
 					continue;
 				std::string from( rename.OldFilename[0] == FileSystem::getOSSlash()
 									  ? rename.OldFilename

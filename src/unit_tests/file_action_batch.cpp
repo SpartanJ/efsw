@@ -4393,6 +4393,32 @@ UTEST( FileActionBatch, RenamedTreeRelocatedByARescanStillReportsItsDeletes ) {
 	EXPECT_TRUE( expected == replay.Paths );
 }
 
+// A watch's events are held to the next pass: a directory rename, then a Delete inside it at its
+// new name, which pairs with an earlier Add. The move is delivered at the Add, before the rename:
+// it names its source as it was then.
+UTEST( FileActionBatch, HeldMoveBeforeARenameOfItsSourceNamesItsSourceBeforeTheRename ) {
+	START_BATCH_TEST();
+	const auto directory = file.make( "n159", true );
+	const auto unrelated = file.make( "unrelated" );
+	ReplayListener replay;
+	FakeWatch source( 4, batch, &replay );
+	FakeWatch held( 5, batch, &replay );
+	replay.Paths = { "/dst/unrelated", "/dst/a", "/dst/a/n159", "/dst/a/n159/file.txt" };
+	// Waits a pass, with the later events of its watch: it was scanned after another watch.
+	held.report( "/dst/", "unrelated", efsw::Actions::Delete, unrelated );
+	held.report( "/dst/", "file.txt", efsw::Actions::Add, file.Info );
+	held.report( "/dst/a/", "n187", efsw::Actions::Moved, directory );
+	held.Next.back().Old = "n159";
+	held.report( "/dst/a/n187/", "file.txt", efsw::Actions::Delete, file.Info );
+	for ( int pass = 0; pass < 3; pass++ )
+		runPass( batch, { &source, &held } );
+	for ( const std::string& error : replay.Errors )
+		fprintf( stderr, "%s\n", error.c_str() );
+	EXPECT_TRUE( replay.Errors.empty() );
+	const std::set<std::string> expected = { "/dst/file.txt", "/dst/a", "/dst/a/n187" };
+	EXPECT_TRUE( expected == replay.Paths );
+}
+
 // A Delete held to the next pass, whose directory the watch then finds renamed with the entry
 // back in it under another name: the move, delivered after the rename, names its source where
 // the rename put it.
