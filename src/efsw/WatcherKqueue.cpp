@@ -614,6 +614,9 @@ void WatcherKqueue::moveDirectory( std::string oldPath, std::string newPath,
 			qsort( &wkq->mChangeList[1], wkq->mChangeListCount, sizeof( KEvent ), comparator );
 
 			for ( auto& childPair : wkq->mWatches ) {
+				// A followed link's watch keeps its target's path.
+				if ( wkq->mFollowedLinks.count( childPair.first ) )
+					continue;
 				std::string childFolderName =
 					FileSystem::fileNameFromPath( childPair.second->Directory );
 				std::string childNewPath = curNPath + childFolderName;

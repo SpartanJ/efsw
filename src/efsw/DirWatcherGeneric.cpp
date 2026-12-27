@@ -80,7 +80,13 @@ void DirWatcherGeneric::resetDirectory( std::string directory ) {
 	DirSnap.setDirectoryInfo( dir );
 
 	for ( auto& child : Directories ) {
-		child.second->resetDirectory( child.first );
+		if ( child.second->FollowedLink ) {
+			std::string target( child.second->DirSnap.DirectoryInfo.Filepath );
+			FileSystem::dirAddSlashAtEnd( target );
+			child.second->resetDirectory( target );
+		} else {
+			child.second->resetDirectory( child.first );
+		}
 	}
 }
 
@@ -133,6 +139,7 @@ void DirWatcherGeneric::addChildren( bool reportNewFiles ) {
 
 				DirWatcherGeneric* child =
 					new DirWatcherGeneric( this, Watch, dir, Recursive, reportNewFiles );
+				child->FollowedLink = "" != link;
 				Directories[name] = child;
 
 				child->addChildren( reportNewFiles );
@@ -343,6 +350,7 @@ DirWatcherGeneric* DirWatcherGeneric::createDirectory( const FileInfo& arrival,
 
 		/// Creates the new directory watcher of the subfolder and check for new files
 		dw = new DirWatcherGeneric( this, Watch, dir, Recursive );
+		dw->FollowedLink = "" != link;
 
 		dw->addChildren();
 

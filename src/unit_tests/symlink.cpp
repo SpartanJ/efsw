@@ -1,6 +1,7 @@
 #include "test_util.hpp"
 #include "utest.h"
 #include <filesystem>
+#include <map>
 
 using namespace efsw_test;
 
@@ -206,6 +207,76 @@ UTEST( Symlink, FollowedLinkRenamedThenMovedOutStopsReporting ) {
 	EXPECT_TRUE( createFile( outside + "/after.txt", "x" ) );
 	EXPECT_TRUE( waitForAllPending( listener, watched ) );
 	EXPECT_EQ( -1, listener.indexOf( efsw::Actions::Add, "after.txt" ) );
+
+	fileWatcher.removeWatch( watched );
+	removeDirectory( root );
+}
+
+namespace {
+
+// Also keeps the directory of each event's file.
+struct DirectoryListener : TestListener {
+	std::mutex directoriesLock;
+	std::map<std::string, std::string> directories;
+
+	void handleFileAction( efsw::WatchID id, const std::string& dir, const std::string& filename,
+						   efsw::Action action, const std::string& oldFilename = "" ) override {
+		{
+			std::lock_guard<std::mutex> lock( directoriesLock );
+			directories[filename] = dir;
+		}
+		TestListener::handleFileAction( id, dir, filename, action, oldFilename );
+	}
+
+	std::string directoryOf( const std::string& filename ) {
+		std::lock_guard<std::mutex> lock( directoriesLock );
+		auto it = directories.find( filename );
+		return it != directories.end() ? it->second : std::string();
+	}
+};
+
+} // namespace
+
+// A followed link's directory renamed: the target is still reported at its own path, which did
+// not change.
+UTEST( Symlink, FollowedLinkKeepsItsTargetPathWhenItsDirectoryIsRenamed ) {
+	const std::string root = getTemporaryDirectory();
+	const std::string watched = root + "/watched";
+	const std::string outside = root + "/outside";
+	ASSERT_TRUE( createDirectory( root ) );
+	ASSERT_TRUE( createDirectory( watched ) );
+	ASSERT_TRUE( createDirectory( watched + "/parent" ) );
+	ASSERT_TRUE( createDirectory( outside ) );
+	try {
+		std::filesystem::create_symlink( outside, watched + "/parent/link" );
+	} catch ( const std::filesystem::filesystem_error& error ) {
+		if ( !symlinkUnavailable( error ) )
+			throw;
+		removeDirectory( root );
+		UTEST_SKIP( "symbolic links are unavailable in this environment" );
+	}
+
+	DirectoryListener listener;
+	efsw::FileWatcher fileWatcher( useGeneric, 100 );
+	fileWatcher.followSymlinks( true );
+	fileWatcher.allowOutOfScopeLinks( true );
+	ASSERT_TRUE( fileWatcher.addWatch( watched, &listener, true ) > 0 );
+	fileWatcher.watch();
+	EXPECT_TRUE( waitForPending( listener, watched ) );
+	EXPECT_TRUE( createFile( outside + "/before.txt", "x" ) );
+	if ( !listener.waitForActions( efsw::Actions::Add, "before.txt", 3000 ) ) {
+		fileWatcher.removeWatch( watched );
+		removeDirectory( root );
+		UTEST_SKIP( "the backend does not follow the link" );
+	}
+
+	EXPECT_TRUE( renameFile( watched + "/parent", watched + "/renamed" ) );
+	EXPECT_TRUE( waitForPending( listener, watched ) );
+	EXPECT_TRUE( createFile( outside + "/after.txt", "x" ) );
+	EXPECT_TRUE( listener.waitForActions( efsw::Actions::Add, "after.txt", 3000 ) );
+	const std::string before = listener.directoryOf( "before.txt" );
+	const std::string after = listener.directoryOf( "after.txt" );
+	EXPECT_STREQ( before.c_str(), after.c_str() );
 
 	fileWatcher.removeWatch( watched );
 	removeDirectory( root );

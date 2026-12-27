@@ -17,6 +17,9 @@ class DirWatcherGeneric {
 	DirectorySnapshot DirSnap;
 	DirWatchMap Directories;
 	bool Recursive;
+	/// Watches the target of a followed symbolic link, at the target's path: renaming the
+	/// directories above the link does not change it.
+	bool FollowedLink{ false };
 
 	DirWatcherGeneric( DirWatcherGeneric* parent, WatcherGeneric* ws, const std::string& directory,
 					   bool recursive, bool reportNewFiles = false );
