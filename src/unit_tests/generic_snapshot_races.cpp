@@ -27,7 +27,51 @@ class RemoveArrivalListener : public TestListener {
 	}
 };
 
+/// Puts another directory, with an entry of the same name, where the parent found one gone,
+/// before the gone directory's watch is dropped.
+class ReplacingWatcher : public efsw::WatcherGeneric {
+  public:
+	using efsw::WatcherGeneric::WatcherGeneric;
+	std::string Gone;
+	std::string Replacement;
+
+	void handleAction( const std::string& directory, const std::string& filename,
+					   efsw::Action action, const std::string& oldFilename,
+					   const efsw::FileInfo& fileInfo ) override {
+		if ( action == efsw::Actions::Delete && filename == "gone" && !Replacement.empty() ) {
+			renameFile( Replacement, Gone );
+			Replacement.clear();
+		}
+		efsw::WatcherGeneric::handleAction( directory, filename, action, oldFilename, fileInfo );
+	}
+};
+
 } // namespace
+
+// A directory found gone took what was in it along: its entries are reported deleted even when
+// another directory took its name, with entries of the same names, before they were.
+UTEST( GenericSnapshotRaces, GoneDirectoryReportsItsEntriesWhenReplaced ) {
+	const std::string root = getTemporaryDirectory() + "_generic_gone_replaced";
+	const std::string outside = getTemporaryDirectory() + "_generic_gone_replaced_out";
+	for ( const std::string& dir : { root, root + "/gone", outside, outside + "/gone" } )
+		ASSERT_TRUE( createDirectory( dir ) );
+	ASSERT_TRUE( createFile( root + "/gone/inside", "x" ) );
+	ASSERT_TRUE( createFile( outside + "/gone/inside", "y" ) );
+	TestListener listener;
+	{
+		efsw::FileWatcher owner( true );
+		efsw::FileWatcherGeneric backend( &owner, 100 );
+		ReplacingWatcher watch( 1, root, &listener, &backend, true );
+		watch.Gone = root + "/gone";
+		watch.Replacement = outside + "/gone";
+		ASSERT_TRUE( renameFile( root + "/gone", outside + "/moved" ) );
+		watch.watch();
+		EXPECT_NE( -1, listener.indexOf( efsw::Actions::Delete, "gone" ) );
+		EXPECT_NE( -1, listener.indexOf( efsw::Actions::Delete, "inside" ) );
+	}
+	removeDirectory( root );
+	removeDirectory( outside );
+}
 
 // DirectorySnapshot already captured the arrival when the trigger's callback deletes it.
 // Discovery must not discard its Add while keeping it in the snapshot for the next Delete.

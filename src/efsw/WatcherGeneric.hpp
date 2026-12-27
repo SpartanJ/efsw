@@ -60,8 +60,9 @@ class WatcherGeneric : public Watcher {
 
 	bool pathInWatches( std::string path );
 
-	void handleAction( const std::string& directory, const std::string& filename, Action action,
-					   const std::string& oldFilename, const FileInfo& fileInfo );
+	virtual void handleAction( const std::string& directory, const std::string& filename,
+							   Action action, const std::string& oldFilename,
+							   const FileInfo& fileInfo );
 
   protected:
 	FileActionBatch mActionBatch;

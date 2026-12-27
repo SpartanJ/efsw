@@ -27,21 +27,15 @@ DirWatcherGeneric::DirWatcherGeneric( DirWatcherGeneric* parent, WatcherGeneric*
 }
 
 DirWatcherGeneric::~DirWatcherGeneric() {
-	/// If the directory was deleted mark the files as deleted
+	// Found gone by its parent: what it had went with it, even when another directory took its
+	// name since. The files first, then the directories.
 	if ( Deleted ) {
-		DirectorySnapshotDiff Diff = DirSnap.scan();
-
-		if ( !DirSnap.exists() ) {
-			FileInfoList::iterator it;
-
-			DiffIterator( FilesDeleted ) {
-				handleAction( ( *it ).Filepath, Actions::Delete, "", *it );
-			}
-
-			DiffIterator( DirsDeleted ) {
-				handleAction( ( *it ).Filepath, Actions::Delete, "", *it );
-			}
-		}
+		for ( const FileInfo& entry : DirSnap.Files )
+			if ( !entry.isDirectory() )
+				handleAction( entry.Filepath, Actions::Delete, "", entry );
+		for ( const FileInfo& entry : DirSnap.Files )
+			if ( entry.isDirectory() )
+				handleAction( entry.Filepath, Actions::Delete, "", entry );
 	}
 
 	DirWatchMap::iterator it = Directories.begin();
