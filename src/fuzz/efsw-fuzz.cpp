@@ -630,9 +630,12 @@ int main( int argc, char** argv ) {
 				std::string old =
 					isAbsolute( event.old ) ? event.old : join( event.dir, event.old );
 				int oldRegistration = registrationOfPath( old );
-				if ( !efsw_fuzz::Replay::allowsMove( oldRegistration, registration, opted ) )
-					errors.push_back( "Moved across non-opted registrations: " + old + " -> " +
-									  path );
+				const bool sameDirectory =
+					old.substr( 0, old.rfind( '/' ) ) == path.substr( 0, path.rfind( '/' ) );
+				if ( !efsw_fuzz::Replay::allowsMove( oldRegistration, registration, sameDirectory,
+													 opted, polling ) )
+					errors.push_back( "Moved between directories without the option: " + old +
+									  " -> " + path );
 				if ( !model.count( old ) && !( lenient && under( old, addedDirs ) ) )
 					errors.push_back( "Moved from missing " + old + " -> " + path );
 				if ( model.count( path ) )

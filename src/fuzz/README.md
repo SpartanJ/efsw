@@ -135,7 +135,7 @@ The `(0)` after a rename is its return value. The errors:
 | `Delete of missing P` | A Delete for a path the listener doesn't have. |
 | `Moved from missing O -> P` | A move from a path the listener doesn't have. Usually events out of order: the source's directory was reported deleted or renamed first. |
 | `Moved onto existing O -> P` | A move onto a path the listener has. |
-| `Moved across non-opted registrations` | A Moved between registrations that didn't both opt in. |
+| `Moved between directories without the option` | A Moved between two directories, in one registration or two, that didn't both opt in to `ReportCrossDirectoryMoves`; or from the generic backend or kqueue, which ignore the option. |
 | `event outside its registration` | An event whose path is outside the registration that reported it. |
 | `missing from replay: P` | A real entry no event reported. |
 | `extra in replay: P` | An entry the events left that is gone. |
