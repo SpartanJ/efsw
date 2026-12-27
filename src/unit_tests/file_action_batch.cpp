@@ -4226,26 +4226,34 @@ UTEST( FileActionBatch, UntrackedDirectoryIsNotPairedAsAMove ) {
 
 namespace {
 
-/// Replays the events on a set of paths, as a listener keeping a tree would.
+/// Replays the events on a set of paths, as a listener keeping a tree would. Paths are kept with
+/// '/' separators: events mix the platform's with those of the scripted directories.
 class ReplayListener : public efsw::FileWatchListener {
   public:
 	std::set<std::string> Paths;
-	std::vector<std::string> Events;
+
+	/// Without a drive letter, which Windows adds to the scripted absolute paths.
+	static std::string normalized( std::string path ) {
+		std::replace( path.begin(), path.end(), '\\', '/' );
+		if ( path.size() > 2 && path[1] == ':' && path[2] == '/' )
+			path.erase( 0, 2 );
+		return path;
+	}
 
 	void handleFileAction( efsw::WatchID, const std::string& dir, const std::string& filename,
 						   efsw::Action action, const std::string& oldFilename ) override {
-		const char slash = efsw::FileSystem::getOSSlash();
-		const std::string directory( !dir.empty() && dir.back() != slash ? dir + slash : dir );
+		const char slash = '/';
+		std::string directory( normalized( dir ) );
+		if ( !directory.empty() && directory.back() != slash )
+			directory += slash;
 		const std::string path( directory + filename );
-		Events.push_back( std::to_string( action ) + " " + path + " " + oldFilename );
 		if ( efsw::Actions::Add == action ) {
 			Paths.insert( path );
 		} else if ( efsw::Actions::Delete == action ) {
 			erase( path );
 		} else if ( efsw::Actions::Moved == action ) {
-			const std::string from( !oldFilename.empty() && oldFilename[0] == slash
-										? oldFilename
-										: directory + oldFilename );
+			const std::string old( normalized( oldFilename ) );
+			const std::string from( !old.empty() && old[0] == slash ? old : directory + old );
 			std::vector<std::string> moved;
 			for ( const std::string& known : Paths )
 				if ( known == from || 0 == known.compare( 0, from.size() + 1, from + slash ) )
@@ -4258,7 +4266,7 @@ class ReplayListener : public efsw::FileWatchListener {
 
   private:
 	void erase( const std::string& path ) {
-		const char slash = efsw::FileSystem::getOSSlash();
+		const char slash = '/';
 		for ( auto it = Paths.begin(); it != Paths.end(); )
 			if ( *it == path || 0 == it->compare( 0, path.size() + 1, path + slash ) )
 				it = Paths.erase( it );
@@ -4300,8 +4308,7 @@ UTEST( FileActionBatch, ArrivingTreeDeleteWaitsForChangesInsideIt ) {
 	ReplayListener replay;
 	RescannedWatch destination( 4, batch, &replay );
 	FakeWatch source( 5, batch, &replay );
-	replay.Paths = { slashes( "/src/n37" ), slashes( "/src/n37/n36" ), slashes( "/src/n37/n10" ),
-					 slashes( "/src/f" ) };
+	replay.Paths = { "/src/n37", "/src/n37/n36", "/src/n37/n10", "/src/f" };
 	destination.Tree = { at( kept, "/dst/n37/n36" ), at( gone, "/dst/n37/n10" ),
 						 at( moved, "/dst/n37/n10/f" ) };
 	destination.Snapshot = { moved.identity() };
@@ -4323,7 +4330,7 @@ UTEST( FileActionBatch, ArrivingTreeDeleteWaitsForChangesInsideIt ) {
 	source.GiveUp.emplace_back( at( tree, "/src/n37" ), std::move( evidence ) );
 	for ( int pass = 0; pass < 3; pass++ )
 		runPass( batch, { &destination, &source } );
-	const std::set<std::string> expected = { slashes( "/dst/n37" ), slashes( "/dst/n37/n36" ) };
+	const std::set<std::string> expected = { "/dst/n37", "/dst/n37/n36" };
 	EXPECT_TRUE( expected == replay.Paths );
 	// The rescan that found the subdirectory gone ran.
 	EXPECT_EQ( 4, destination.Scans );

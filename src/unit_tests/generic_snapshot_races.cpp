@@ -1,5 +1,6 @@
 #include "test_util.hpp"
 #include "utest.h"
+#include <algorithm>
 #include <efsw/FileWatcherGeneric.hpp>
 #include <efsw/WatcherGeneric.hpp>
 #include <set>
@@ -151,23 +152,34 @@ UTEST( GenericSnapshotRaces, FilePassesThroughAnotherWatchBeforeEnteringAnArrivi
 }
 
 namespace {
-/// Replays the events on a set of paths, as a listener keeping a tree would.
+/// Replays the events on a set of paths, as a listener keeping a tree would. Paths are kept
+/// below the test's root folder, named Root, with '/' separators: efsw reports them resolved,
+/// as /private/tmp for /tmp on macOS, and with the platform's separators.
 class GenericReplayListener : public efsw::FileWatchListener {
   public:
+	std::string Root;
 	std::set<std::string> Paths;
+
+	std::string relative( std::string path ) const {
+		std::replace( path.begin(), path.end(), '\\', '/' );
+		const size_t root = path.find( Root );
+		return root == std::string::npos ? path : path.substr( root + Root.size() );
+	}
 
 	void handleFileAction( efsw::WatchID, const std::string& dir, const std::string& filename,
 						   efsw::Action action, const std::string& oldFilename ) override {
-		const std::string directory( !dir.empty() && dir.back() != '/' ? dir + "/" : dir );
+		std::string directory( relative( dir ) );
+		if ( !directory.empty() && directory.back() != '/' )
+			directory += '/';
 		const std::string path( directory + filename );
 		if ( efsw::Actions::Add == action ) {
 			Paths.insert( path );
 		} else if ( efsw::Actions::Delete == action ) {
 			erase( path );
 		} else if ( efsw::Actions::Moved == action ) {
-			const std::string from( !oldFilename.empty() && oldFilename[0] == '/'
-										? oldFilename
-										: directory + oldFilename );
+			const std::string old( relative( oldFilename ) );
+			const std::string from(
+				old != oldFilename || ( !old.empty() && old[0] == '/' ) ? old : directory + old );
 			std::vector<std::string> moved;
 			for ( const std::string& known : Paths )
 				if ( known == from || 0 == known.compare( 0, from.size() + 1, from + "/" ) )
@@ -203,6 +215,7 @@ UTEST( GenericSnapshotRaces, EntryMovedInsideAHeldArrivingTreeIsReportedWhereItW
 	ASSERT_TRUE( createFile( root + "/second/gone", "x" ) );
 	ASSERT_TRUE( createFile( root + "/second/a/doomed", "x" ) );
 	GenericReplayListener listener;
+	listener.Root = root.substr( root.rfind( '/' ) + 1 );
 	{
 		efsw::FileWatcher owner( true );
 		efsw::FileWatcherGeneric backend( &owner, 100 );
@@ -219,8 +232,7 @@ UTEST( GenericSnapshotRaces, EntryMovedInsideAHeldArrivingTreeIsReportedWhereItW
 			}
 			batch.finishPass();
 		};
-		listener.Paths = { root + "/second/a", root + "/second/a/tree", root + "/second/a/doomed",
-						   root + "/second/gone" };
+		listener.Paths = { "/second/a", "/second/a/tree", "/second/a/doomed", "/second/gone" };
 		ASSERT_TRUE( renameFile( root + "/second/gone", root + "/out/gone" ) );
 		ASSERT_TRUE( renameFile( root + "/out/in", root + "/second/a/tree/in" ) );
 		ASSERT_TRUE( renameFile( root + "/second/a/tree", root + "/second/tree" ) );
@@ -230,9 +242,8 @@ UTEST( GenericSnapshotRaces, EntryMovedInsideAHeldArrivingTreeIsReportedWhereItW
 		for ( int i = 0; i < 4; i++ )
 			pass();
 	}
-	const std::set<std::string> expected = { root + "/second/a", root + "/second/tree",
-											 root + "/second/tree/in",
-											 root + "/second/tree/entry" };
+	const std::set<std::string> expected = { "/second/a", "/second/tree", "/second/tree/in",
+											 "/second/tree/entry" };
 	EXPECT_TRUE( expected == listener.Paths );
 	removeDirectory( root );
 }
@@ -248,6 +259,7 @@ UTEST( GenericSnapshotRaces, DirectoryMoveWaitsForHeldChangesInsideIt ) {
 		ASSERT_TRUE( createDirectory( dir ) );
 	ASSERT_TRUE( createFile( root + "/source/gone", "x" ) );
 	GenericReplayListener listener;
+	listener.Root = root.substr( root.rfind( '/' ) + 1 );
 	{
 		efsw::FileWatcher owner( true );
 		efsw::FileWatcherGeneric backend( &owner, 100 );
@@ -263,7 +275,7 @@ UTEST( GenericSnapshotRaces, DirectoryMoveWaitsForHeldChangesInsideIt ) {
 			watch.watch();
 			batch.scanned( &watch );
 		};
-		listener.Paths = { root + "/source/d", root + "/source/gone" };
+		listener.Paths = { "/source/d", "/source/gone" };
 		ASSERT_EQ( 0, std::remove( ( root + "/source/gone" ).c_str() ) );
 		ASSERT_TRUE( createFile( root + "/source/d/new", "x" ) );
 		batch.beginPass();
@@ -279,7 +291,7 @@ UTEST( GenericSnapshotRaces, DirectoryMoveWaitsForHeldChangesInsideIt ) {
 			batch.finishPass();
 		}
 	}
-	const std::set<std::string> expected = { root + "/destination/d", root + "/destination/d/new" };
+	const std::set<std::string> expected = { "/destination/d", "/destination/d/new" };
 	EXPECT_TRUE( expected == listener.Paths );
 	removeDirectory( root );
 }
