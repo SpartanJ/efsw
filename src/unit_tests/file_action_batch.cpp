@@ -4231,6 +4231,8 @@ namespace {
 class ReplayListener : public efsw::FileWatchListener {
   public:
 	std::set<std::string> Paths;
+	/// The moves from a path the replay did not have.
+	std::vector<std::string> Errors;
 
 	/// Without a drive letter, which Windows adds to the scripted absolute paths.
 	static std::string normalized( std::string path ) {
@@ -4254,6 +4256,8 @@ class ReplayListener : public efsw::FileWatchListener {
 		} else if ( efsw::Actions::Moved == action ) {
 			const std::string old( normalized( oldFilename ) );
 			const std::string from( !old.empty() && old[0] == slash ? old : directory + old );
+			if ( !Paths.count( from ) )
+				Errors.push_back( "Moved from missing " + from );
 			std::vector<std::string> moved;
 			for ( const std::string& known : Paths )
 				if ( known == from || 0 == known.compare( 0, from.size() + 1, from + slash ) )
@@ -4356,4 +4360,28 @@ UTEST( FileActionBatch, ReleasedSourceIsNamedAfterItsDirectoryRename ) {
 		runPass( batch, { &other, &watch } );
 	const std::set<std::string> expected = { "/w2/n175", "/w2/n175/n171" };
 	EXPECT_TRUE( expected == replay.Paths );
+}
+
+// An entry seen arriving in one watch, then renamed by another back where it came from and
+// deleted from there: it did not leave from that name for the arrival, which is no move.
+UTEST( FileActionBatch, ArrivalIsNotAMoveFromWhereItWasRenamedLater ) {
+	START_BATCH_TEST();
+	efsw::FileInfo directory = file.make( "n118", true );
+	efsw::FileInfo entry = file.make( "n118/n162", true );
+	ReplayListener replay;
+	FakeWatch other( 4, batch, &replay );
+	FakeWatch watch( 5, batch, &replay );
+	replay.Paths = { "/w1/n163", "/w2/n118", "/w2/n118/n162" };
+	other.report( "/w1/n163/", "n162", efsw::Actions::Add, at( entry, "/w1/n163/n162" ) );
+	watch.report( "/w2/n118/", "n171", efsw::Actions::Moved, at( entry, "/w2/n118/n171" ) );
+	watch.Next.back().Old = "n162";
+	watch.report( "/w2/", "n118", efsw::Actions::Delete, directory );
+	watch.report( "/w2/n118/", "n171", efsw::Actions::Delete, at( entry, "/w2/n118/n171" ) );
+	runPass( batch, { &other, &watch } );
+	other.report( "/w1/n163/", "n162", efsw::Actions::Delete, at( entry, "/w1/n163/n162" ) );
+	for ( int pass = 0; pass < 3; pass++ )
+		runPass( batch, { &other, &watch } );
+	const std::set<std::string> expected = { "/w1/n163" };
+	EXPECT_TRUE( expected == replay.Paths );
+	EXPECT_TRUE( replay.Errors.empty() );
 }

@@ -1086,13 +1086,28 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 		}
 	}
 
+	// An entry a watch renamed, after the Add of its identity, to where it is then deleted from
+	// did not leave from there for the Add: it came back from it. Such an Add and Delete are no
+	// move of their own.
+	for ( size_t i = 0; i < mEvents.size(); i++ ) {
+		const Event& event = mEvents[i];
+		if ( event.Info.Inode == 0 || event.ActionType != Actions::Moved )
+			continue;
+		const Candidates* found = candidates.find( event.Info.identity() );
+		if ( found && found->Added == 1 && found->Deleted == 1 && found->Created < i &&
+			 i < found->Removed &&
+			 samePath( event.Info.Filepath, mEvents[found->Removed].Info.Filepath ) )
+			candidates[event.Info.identity()].RenamedInBetween = true;
+	}
+
 	// The Add and Delete positions of each identity with one of each. Directories come first,
 	// outermost first, by destination path: a moved directory claims the events inside it
 	// before the moves nested in it are considered. Then the rest, in collection order.
 	std::vector<std::pair<size_t, size_t>>& pairs = mScratch.Pairs;
 	pairs.clear();
 	candidates.forEach( [&]( const Candidates& identity ) {
-		if ( identity.Added == 1 && identity.Deleted == 1 && !mEvents[identity.Removed].Untracked )
+		if ( identity.Added == 1 && identity.Deleted == 1 && !identity.RenamedInBetween &&
+			 !mEvents[identity.Removed].Untracked )
 			pairs.emplace_back( identity.Created, identity.Removed );
 	} );
 	std::sort( pairs.begin(), pairs.end(),
