@@ -113,15 +113,10 @@ void WatcherKqueue::addAll() {
 		return;
 	}
 
-	mDirSnap.setDirectoryInfo( Directory );
-	mDirSnap.scan();
-	struct stat directoryInfo;
-	if ( fstat( fd, &directoryInfo ) == 0 )
-		mDirectoryIdentity = FileIdentity( directoryInfo.st_dev, directoryInfo.st_ino );
-
 	mChangeList.resize( KEVENT_RESERVE_VALUE );
 
-	// Creates the kevent for the folder
+	// Creates the kevent for the folder, before listing it: a change after the listing, but
+	// before the kevent, would never be reported.
 	EV_SET( &mChangeList[0], fd, EVFILT_VNODE, EV_ADD | EV_ENABLE | EV_ONESHOT,
 			NOTE_DELETE | NOTE_EXTEND | NOTE_WRITE | NOTE_ATTRIB | NOTE_RENAME, 0, 0 );
 
@@ -129,6 +124,12 @@ void WatcherKqueue::addAll() {
 	kevent( mKqueue, mChangeList.data(), 1, NULL, 0, &timeout );
 
 	mWatcher->addFD();
+
+	mDirSnap.setDirectoryInfo( Directory );
+	mDirSnap.scan();
+	struct stat directoryInfo;
+	if ( fstat( fd, &directoryInfo ) == 0 )
+		mDirectoryIdentity = FileIdentity( directoryInfo.st_dev, directoryInfo.st_ino );
 
 	// Get the files and directories from the directory
 	FileInfoList files = FileSystem::filesInfoFromPath( Directory );
@@ -314,8 +315,12 @@ void WatcherKqueue::rescan() {
 	efDEBUG( "rescan(): Rescanning: %s\n", Directory.c_str() );
 
 	if ( !FileSystem::isDirectory( Directory ) ) {
+		// Gone from its path: renamed with a directory above it, whose scan comes later and
+		// moves this watch, or deleted. What changed in it is scanned at its new path then.
+		mRescanAtNewPath = true;
 		return;
 	}
+	mRescanAtNewPath = false;
 
 	DirectorySnapshotDiff Diff = mDirSnap.scan();
 
@@ -354,6 +359,10 @@ void WatcherKqueue::rescan() {
 		}
 
 		DiffIterator( FilesModified ) {
+			// Replaced at its name by another file, the descriptor follows the new one: the old
+			// one's events, as its Delete where it went, are not the name's.
+			if ( !refreshFile( *it ) )
+				mFilesNeedReopen = true;
 			handleAction( ( *it ).Filepath, Actions::Modified, "", *it );
 		}
 
@@ -464,8 +473,13 @@ void WatcherKqueue::handleFolderAction( std::string filename, efsw::Action actio
 void WatcherKqueue::sendDirChanged() {
 	// Reported by the parent like its other entries: collected while the root collects, so
 	// that no listener runs in the middle of the root's scan.
-	if ( NULL != mParent )
-		mParent->handleFolderAction( Directory, Actions::Modified, "", mDirSnap.DirectoryInfo );
+	if ( NULL == mParent )
+		return;
+	// A followed link's watch watches its target: the parent's entry is the link.
+	auto link = mParent->mFollowedLinks.find( ID );
+	mParent->handleFolderAction(
+		link != mParent->mFollowedLinks.end() ? mParent->Directory + link->second : Directory,
+		Actions::Modified, "", mDirSnap.DirectoryInfo );
 }
 
 void WatcherKqueue::watch() {
@@ -706,6 +720,9 @@ void WatcherKqueue::moveDirectory( std::string oldPath, std::string newPath,
 			qsort( &wkq->mChangeList[1], wkq->mChangeListCount, sizeof( KEvent ), comparator );
 
 			for ( auto& childPair : wkq->mWatches ) {
+				// A followed link's watch keeps its target's path.
+				if ( wkq->mFollowedLinks.count( childPair.first ) )
+					continue;
 				std::string childFolderName =
 					FileSystem::fileNameFromPath( childPair.second->Directory );
 				std::string childNewPath = curNPath + childFolderName;
@@ -718,6 +735,19 @@ void WatcherKqueue::moveDirectory( std::string oldPath, std::string newPath,
 	if ( emitEvents ) {
 		handleFolderAction( newPath, efsw::Actions::Moved, oldPath, fileInfo );
 	}
+
+	// After the move is reported, the changes its watches could not scan at their old paths.
+	if ( WatcherKqueue* moved = dynamic_cast<WatcherKqueue*>( watch ) )
+		moved->rescanAtNewPaths();
+}
+
+void WatcherKqueue::rescanAtNewPaths() {
+	if ( mRescanAtNewPath )
+		rescan();
+	// Parents first: a rescan can add and remove the watches below it.
+	for ( auto& child : mWatches )
+		if ( WatcherKqueue* watch = dynamic_cast<WatcherKqueue*>( child.second ) )
+			watch->rescanAtNewPaths();
 }
 
 WatchID WatcherKqueue::addWatch( const std::string& directory, FileWatchListener* watcher,

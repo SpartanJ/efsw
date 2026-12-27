@@ -17,6 +17,9 @@ class DirWatcherGeneric {
 	DirectorySnapshot DirSnap;
 	DirWatchMap Directories;
 	bool Recursive;
+	/// Watches the target of a followed symbolic link, at the target's path: renaming the
+	/// directories above the link does not change it.
+	bool FollowedLink{ false };
 
 	DirWatcherGeneric( DirWatcherGeneric* parent, WatcherGeneric* ws, const std::string& directory,
 					   bool recursive, bool reportNewFiles = false );
@@ -64,6 +67,11 @@ class DirWatcherGeneric {
 
 	/// @return The path of an entry of this directory, with a final separator.
 	std::string childPath( const std::string& name ) const;
+
+	/// A link of this tree to the directory the watcher of a removed link watches, without a
+	/// watcher of its own, takes the watcher over: the target stays watched through it.
+	/// @return Whether one did.
+	bool adoptLink( DirWatcherGeneric* link, const std::string& target );
 
 	/// @return Whether the directory had a watcher, now at its new name.
 	bool moveDirectory( std::string oldDir, std::string newDir );

@@ -116,6 +116,8 @@ class WatcherKqueue : public Watcher {
 	bool mNeedsRecursiveRescan;
 	bool mFilesNeedReopen{ false };
 	FileActionBatch mActionBatch;
+	/// A scan found the directory gone from its path: see rescanAtNewPaths().
+	bool mRescanAtNewPath{ false };
 
 	bool pathInWatches( const std::string& path );
 
@@ -138,6 +140,10 @@ class WatcherKqueue : public Watcher {
 	WatcherKqueue* root();
 
 	void rescanTree();
+	/// After this watch's tree moved: scans again, at their new paths, the watches of the tree
+	/// whose scans found their directory gone, as they do when a directory above them was renamed
+	/// and its own scan had not yet moved them.
+	void rescanAtNewPaths();
 
 	KEvent* findFile( const std::string& name );
 

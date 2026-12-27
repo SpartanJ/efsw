@@ -80,7 +80,13 @@ void DirWatcherGeneric::resetDirectory( std::string directory ) {
 	DirSnap.setDirectoryInfo( dir );
 
 	for ( auto& child : Directories ) {
-		child.second->resetDirectory( child.first );
+		if ( child.second->FollowedLink ) {
+			std::string target( child.second->DirSnap.DirectoryInfo.Filepath );
+			FileSystem::dirAddSlashAtEnd( target );
+			child.second->resetDirectory( target );
+		} else {
+			child.second->resetDirectory( child.first );
+		}
 	}
 }
 
@@ -133,6 +139,7 @@ void DirWatcherGeneric::addChildren( bool reportNewFiles ) {
 
 				DirWatcherGeneric* child =
 					new DirWatcherGeneric( this, Watch, dir, Recursive, reportNewFiles );
+				child->FollowedLink = "" != link;
 				Directories[name] = child;
 
 				child->addChildren( reportNewFiles );
@@ -356,6 +363,7 @@ DirWatcherGeneric* DirWatcherGeneric::createDirectory( const FileInfo& arrival,
 
 		/// Creates the new directory watcher of the subfolder and check for new files
 		dw = new DirWatcherGeneric( this, Watch, dir, Recursive );
+		dw->FollowedLink = "" != link;
 
 		dw->addChildren();
 
@@ -391,15 +399,51 @@ void DirWatcherGeneric::removeDirectory( std::string dir ) {
 	if ( dit != Directories.end() ) {
 		dw = dit->second;
 
+		/// Remove the directory from the map
+		Directories.erase( dit );
+
+		// A followed link gone: another link of the watch to its target may still be there.
+		if ( dw->FollowedLink ) {
+			std::string target( dw->DirSnap.DirectoryInfo.Filepath );
+			FileSystem::dirAddSlashAtEnd( target );
+			DirWatcherGeneric* root = this;
+			while ( NULL != root->Parent )
+				root = root->Parent;
+			if ( root->adoptLink( dw, target ) )
+				return;
+		}
+
 		/// Flag it as deleted so it fire the event for every file inside deleted
 		dw->Deleted = true;
 
 		/// Delete the DirWatcherGeneric
 		efSAFE_DELETE( dw );
-
-		/// Remove the directory from the map
-		Directories.erase( dit->first );
 	}
+}
+
+bool DirWatcherGeneric::adoptLink( DirWatcherGeneric* link, const std::string& target ) {
+	for ( const FileInfo& entry : DirSnap.Files ) {
+		if ( !entry.isDirectory() )
+			continue;
+		const std::string name( FileSystem::fileNameFromPath( entry.Filepath ) );
+		if ( Directories.count( name ) )
+			continue;
+		std::string curPath;
+		std::string resolved( FileSystem::getLinkRealPath( entry.Filepath, curPath ) );
+		if ( resolved.empty() )
+			continue;
+		FileSystem::dirAddSlashAtEnd( resolved );
+		if ( resolved != target || !Watch->WatcherImpl->linkAllowed( curPath, resolved ) )
+			continue;
+		link->Parent = this;
+		Directories[name] = link;
+		return true;
+	}
+	for ( auto& child : Directories ) {
+		if ( child.second != link && child.second->adoptLink( link, target ) )
+			return true;
+	}
+	return false;
 }
 
 bool DirWatcherGeneric::moveDirectory( std::string oldDir, std::string newDir ) {
@@ -423,7 +467,9 @@ bool DirWatcherGeneric::moveDirectory( std::string oldDir, std::string newDir ) 
 
 		Directories[newDir] = dw;
 
-		dw->resetDirectory( newDir );
+		// A followed link renamed: its watcher keeps the target's path.
+		if ( !dw->FollowedLink )
+			dw->resetDirectory( newDir );
 		return true;
 	}
 	return false;

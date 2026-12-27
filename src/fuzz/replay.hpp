@@ -7,13 +7,20 @@ namespace efsw_fuzz {
 
 struct Replay {
 
-	/// Unknown registrations are errors, not indices into the option table. A rename inside
-	/// one registration does not require cross-directory correlation to be enabled.
+	/// Whether a Moved event from a path of the source registration to one of the destination
+	/// is valid. Unknown registrations are errors, not indices into the option table. A rename
+	/// within one directory is reported by every backend. A move between directories needs
+	/// ReportCrossDirectoryMoves on both registrations, even when they are one.
+	/// @param sameDirectory Whether the source and the destination are in one directory.
 	template <size_t Count>
-	static bool allowsMove( int source, int destination, const bool ( &opted )[Count] ) {
-		return source >= 0 && destination >= 0 && static_cast<size_t>( source ) < Count &&
-			   static_cast<size_t>( destination ) < Count &&
-			   ( source == destination || ( opted[source] && opted[destination] ) );
+	static bool allowsMove( int source, int destination, bool sameDirectory,
+							const bool ( &opted )[Count] ) {
+		if ( source < 0 || destination < 0 || static_cast<size_t>( source ) >= Count ||
+			 static_cast<size_t>( destination ) >= Count )
+			return false;
+		if ( sameDirectory )
+			return source == destination;
+		return opted[source] && opted[destination];
 	}
 };
 
