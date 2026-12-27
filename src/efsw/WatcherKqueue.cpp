@@ -109,15 +109,10 @@ void WatcherKqueue::addAll() {
 		return;
 	}
 
-	mDirSnap.setDirectoryInfo( Directory );
-	mDirSnap.scan();
-	struct stat directoryInfo;
-	if ( fstat( fd, &directoryInfo ) == 0 )
-		mDirectoryIdentity = FileIdentity( directoryInfo.st_dev, directoryInfo.st_ino );
-
 	mChangeList.resize( KEVENT_RESERVE_VALUE );
 
-	// Creates the kevent for the folder
+	// Creates the kevent for the folder, before listing it: a change after the listing, but
+	// before the kevent, would never be reported.
 	EV_SET( &mChangeList[0], fd, EVFILT_VNODE, EV_ADD | EV_ENABLE | EV_ONESHOT,
 			NOTE_DELETE | NOTE_EXTEND | NOTE_WRITE | NOTE_ATTRIB | NOTE_RENAME, 0, 0 );
 
@@ -125,6 +120,12 @@ void WatcherKqueue::addAll() {
 	kevent( mKqueue, mChangeList.data(), 1, NULL, 0, &timeout );
 
 	mWatcher->addFD();
+
+	mDirSnap.setDirectoryInfo( Directory );
+	mDirSnap.scan();
+	struct stat directoryInfo;
+	if ( fstat( fd, &directoryInfo ) == 0 )
+		mDirectoryIdentity = FileIdentity( directoryInfo.st_dev, directoryInfo.st_ino );
 
 	// Get the files and directories from the directory
 	FileInfoList files = FileSystem::filesInfoFromPath( Directory );
