@@ -1505,8 +1505,10 @@ UTEST( CrossWatchMoves, NestedWatchStillSeesItsHalf ) {
 	EXPECT_EQ( -1, outerListener.indexOf( efsw::Actions::Delete, "dir" ) );
 	EXPECT_EQ( -1, outerListener.indexOf( efsw::Actions::Add, "kept.txt" ) );
 	EXPECT_EQ( -1, outerListener.indexOf( efsw::Actions::Delete, "kept.txt" ) );
-	// The inner watch keeps what left with the directory.
-	EXPECT_TRUE( innerListener.waitForActions( efsw::Actions::Delete, "kept.txt" ) );
+	// The inner watch keeps what left with the directory, where its backend reports that: the
+	// generic one does, from its snapshot, while native ones report the directory alone.
+	if ( useGeneric )
+		EXPECT_TRUE( innerListener.waitForActions( efsw::Actions::Delete, "kept.txt" ) );
 
 	// A move both watches cover: each gets it.
 	EXPECT_TRUE( createDirectory( outer + "/inner/a" ) );
