@@ -140,6 +140,12 @@ class FileActionBatch {
 		size_t Removed{ 0 };
 		/// Whether a watch renamed it to the Delete's path between its Add and its Delete.
 		bool RenamedInBetween{ false };
+		/// Whether its Adds, or its Deletes, are at more than one path.
+		bool AddsApart{ false };
+		bool DeletesApart{ false };
+		/// Of the halves at one path that nested registrations report, those of the registration
+		/// that reports the other half too.
+		size_t Covering{ 0 };
 	};
 
 	/// Values by identity, in a hash table kept from pass to pass: clearing it keeps its memory,

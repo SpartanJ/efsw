@@ -1078,11 +1078,47 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 			continue;
 		Candidates& identity = candidates[event.Info.identity()];
 		if ( event.ActionType == Actions::Add ) {
+			if ( identity.Added > 0 &&
+				 !samePath( event.Info.Filepath, mEvents[identity.Created].Info.Filepath ) )
+				identity.AddsApart = true;
 			identity.Added++;
 			identity.Created = i;
 		} else {
+			if ( identity.Deleted > 0 &&
+				 !samePath( event.Info.Filepath, mEvents[identity.Removed].Info.Filepath ) )
+				identity.DeletesApart = true;
 			identity.Deleted++;
 			identity.Removed = i;
+		}
+	}
+
+	// Registrations nested in one another report the same half, at the same path, when the
+	// inner one covers only that path: the move is the registration's that reports both halves,
+	// and the inner one keeps its half.
+	auto nestedHalves = []( const Candidates& identity ) {
+		return ( identity.Added == 1 && identity.Deleted > 1 && !identity.DeletesApart ) ||
+			   ( identity.Deleted == 1 && identity.Added > 1 && !identity.AddsApart );
+	};
+	bool anyNested = false;
+	candidates.forEach( [&]( const Candidates& identity ) { anyNested |= nestedHalves( identity ); } );
+	if ( anyNested ) {
+		for ( size_t i = 0; i < mEvents.size(); i++ ) {
+			const Event& event = mEvents[i];
+			if ( event.Info.Inode == 0 || NULL == event.Owner ||
+				 ( event.ActionType != Actions::Add && event.ActionType != Actions::Delete ) )
+				continue;
+			Candidates& identity = candidates[event.Info.identity()];
+			if ( !nestedHalves( identity ) )
+				continue;
+			if ( identity.Deleted > 1 && event.ActionType == Actions::Delete &&
+				 event.Owner == mEvents[identity.Created].Owner ) {
+				identity.Covering++;
+				identity.Removed = i;
+			} else if ( identity.Added > 1 && event.ActionType == Actions::Add &&
+						event.Owner == mEvents[identity.Removed].Owner ) {
+				identity.Covering++;
+				identity.Created = i;
+			}
 		}
 	}
 
@@ -1106,8 +1142,8 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 	std::vector<std::pair<size_t, size_t>>& pairs = mScratch.Pairs;
 	pairs.clear();
 	candidates.forEach( [&]( const Candidates& identity ) {
-		if ( identity.Added == 1 && identity.Deleted == 1 && !identity.RenamedInBetween &&
-			 !mEvents[identity.Removed].Untracked )
+		if ( ( ( identity.Added == 1 && identity.Deleted == 1 ) || identity.Covering == 1 ) &&
+			 !identity.RenamedInBetween && !mEvents[identity.Removed].Untracked )
 			pairs.emplace_back( identity.Created, identity.Removed );
 	} );
 	std::sort( pairs.begin(), pairs.end(),

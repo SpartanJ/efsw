@@ -1481,8 +1481,30 @@ UTEST( CrossWatchMoves, NestedWatchStillSeesItsHalf ) {
 
 	EXPECT_TRUE( renameFile( outer + "/inner/file.txt", outer + "/other/file.txt" ) );
 	EXPECT_TRUE( innerListener.waitForActions( efsw::Actions::Delete, "file.txt" ) );
-	EXPECT_TRUE( outerListener.waitForAnyAction( { efsw::Actions::Moved, efsw::Actions::Add },
-												 "file.txt" ) );
+	EXPECT_TRUE( outerListener.waitForActions( efsw::Actions::Moved, "file.txt" ) );
+	EXPECT_TRUE( waitForAllPending( outerListener, outer ) );
+	EXPECT_EQ( -1, outerListener.indexOf( efsw::Actions::Add, "file.txt" ) );
+	EXPECT_EQ( -1, outerListener.indexOf( efsw::Actions::Delete, "file.txt" ) );
+
+	// A directory, with an entry: the outer watch gets its move alone.
+	EXPECT_TRUE( createDirectory( outer + "/inner/dir" ) );
+	EXPECT_TRUE( innerListener.waitForActions( efsw::Actions::Add, "dir" ) );
+	EXPECT_TRUE( outerListener.waitForActions( efsw::Actions::Add, "dir" ) );
+	EXPECT_TRUE( createFile( outer + "/inner/dir/kept.txt", "x" ) );
+	EXPECT_TRUE( innerListener.waitForActions( efsw::Actions::Add, "kept.txt" ) );
+	EXPECT_TRUE( outerListener.waitForActions( efsw::Actions::Add, "kept.txt" ) );
+	EXPECT_TRUE( waitForAllPending( innerListener, outer + "/inner" ) );
+	EXPECT_TRUE( waitForAllPending( outerListener, outer ) );
+	innerListener.clearEvents();
+	outerListener.clearEvents();
+	EXPECT_TRUE( renameFile( outer + "/inner/dir", outer + "/other/dir" ) );
+	EXPECT_TRUE( innerListener.waitForActions( efsw::Actions::Delete, "dir" ) );
+	EXPECT_TRUE( outerListener.waitForActions( efsw::Actions::Moved, "dir" ) );
+	EXPECT_TRUE( waitForAllPending( outerListener, outer ) );
+	EXPECT_EQ( -1, outerListener.indexOf( efsw::Actions::Add, "dir" ) );
+	EXPECT_EQ( -1, outerListener.indexOf( efsw::Actions::Delete, "dir" ) );
+	EXPECT_EQ( -1, outerListener.indexOf( efsw::Actions::Add, "kept.txt" ) );
+	EXPECT_EQ( -1, outerListener.indexOf( efsw::Actions::Delete, "kept.txt" ) );
 
 	watcher.removeWatch( innerId );
 	watcher.removeWatch( outerId );
