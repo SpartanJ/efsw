@@ -2891,6 +2891,60 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 				added->WithContents = true;
 		}
 
+		// An entry listed without identity, renamed while it was listed, on either side: at a
+		// path below the root where the other side has an entry of its kind, which no other
+		// entry of the other side's identity explains, it stayed where it was.
+		{
+			std::unordered_map<std::string, const FileInfo*>& unknownAfter = mScratch.UnknownAfter;
+			unknownAfter.clear();
+			for ( const FileInfo* entry : destinationTree )
+				if ( entry->Inode == 0 && inside( *entry, destinationRoot, after.RootLength ) &&
+					 !carried( carriedIn, entry->Filepath ) )
+					unknownAfter.emplace( after.relative( entry ), entry );
+			const bool unknownBefore =
+				std::any_of( before.ById.begin(), before.ById.end(),
+							 []( const TreeEntry& entry ) { return entry.Info->Inode == 0; } );
+			if ( !unknownAfter.empty() || unknownBefore ) {
+				std::unordered_map<std::string, size_t> afterAt;
+				std::unordered_set<FileIdentity, FileIdentityHash> afterIds, beforeIds;
+				for ( size_t a = 0; a < after.ById.size(); a++ ) {
+					afterAt.emplace( after.relative( after.ById[a].Info ), a );
+					afterIds.insert( after.ById[a].Identity );
+				}
+				for ( const TreeEntry& entry : before.ById )
+					if ( entry.Info->Inode != 0 )
+						beforeIds.insert( entry.Identity );
+				std::vector<bool> stayed( after.ById.size(), false );
+				before.ById.erase(
+					std::remove_if(
+						before.ById.begin(), before.ById.end(),
+						[&]( const TreeEntry& entry ) {
+							const std::string place = before.relative( entry.Info );
+							if ( entry.Info->Inode != 0 ) {
+								auto unknown = unknownAfter.find( place );
+								return unknown != unknownAfter.end() &&
+									   unknown->second->isDirectory() ==
+										   entry.Info->isDirectory() &&
+									   !afterIds.count( entry.Identity );
+							}
+							auto known = afterAt.find( place );
+							if ( known == afterAt.end() ||
+								 after.ById[known->second].Info->isDirectory() !=
+									 entry.Info->isDirectory() ||
+								 beforeIds.count( after.ById[known->second].Identity ) )
+								return false;
+							stayed[known->second] = true;
+							return true;
+						} ),
+					before.ById.end() );
+				size_t kept = 0;
+				for ( size_t a = 0; a < after.ById.size(); a++ )
+					if ( !stayed[a] )
+						after.ById[kept++] = after.ById[a];
+				after.ById.resize( kept );
+			}
+		}
+
 		// The entries whose path below the root differs, by identity and kind. Hard links share
 		// one: the links whose paths match are kept, and the rest are deleted and created.
 		auto samePlace = [&]( const FileInfo* a, const FileInfo* b ) {

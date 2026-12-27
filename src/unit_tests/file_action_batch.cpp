@@ -4610,3 +4610,39 @@ UTEST( FileActionBatch, EntryWithoutIdentityLeavingWithAMovedTreeIsReportedDelet
 	EXPECT_TRUE( expected == replay.Paths );
 	EXPECT_TRUE( replay.Errors.empty() );
 }
+
+// As above, but the entry without identity is still in the tree where it arrived: it is the entry
+// listed there, which the tree's comparison does not report deleted and added again.
+// A directory arrives from another watch, its listing missing the identity of an entry renamed
+// meanwhile, which then appears back: it is the same entry, not deleted. The watch's later
+// Delete without identity of it, as the directory moves on, is the one the listener gets.
+UTEST( FileActionBatch, EntryListedWithoutIdentityIsNotReportedDeleted ) {
+	START_BATCH_TEST();
+	efsw::FileInfo tree = file.make( "t", true );
+	efsw::FileInfo kept = file.make( "t/kept" );
+	efsw::FileInfo unknown( "/nowhere/kept" );
+	ASSERT_EQ( 0u, (unsigned)unknown.Inode );
+	ReplayListener replay;
+	FakeWatch middle( 4, batch, &replay );
+	FakeWatch source( 5, batch, &replay );
+	FakeWatch last( 6, batch, &replay );
+	replay.Paths = { "/w2/t", "/w2/t/kept" };
+	middle.Tree = { at( unknown, "/w3/t/kept" ) };
+	middle.report( "/w3/", "t", efsw::Actions::Add, at( tree, "/w3/t" ) );
+	source.report( "/w2/", "t", efsw::Actions::Delete, at( tree, "/w2/t" ) );
+	source.GiveUp.emplace_back( at( tree, "/w2/t" ), std::vector<efsw::FileInfoList>() );
+	source.report( "/w2/t/", "kept", efsw::Actions::Delete, at( kept, "/w2/t/kept" ) );
+	runPass( batch, { &middle, &source, &last } );
+	const std::set<std::string> moved = { "/w3/t", "/w3/t/kept" };
+	EXPECT_TRUE( moved == replay.Paths );
+	last.Tree = { at( kept, "/w1/t/kept" ) };
+	last.report( "/w1/", "t", efsw::Actions::Add, at( tree, "/w1/t" ) );
+	middle.report( "/w3/", "t", efsw::Actions::Delete, at( tree, "/w3/t" ) );
+	middle.GiveUp.emplace_back( at( tree, "/w3/t" ), std::vector<efsw::FileInfoList>() );
+	middle.report( "/w3/t/", "kept", efsw::Actions::Delete, at( unknown, "/w3/t/kept" ) );
+	for ( int pass = 0; pass < 3; pass++ )
+		runPass( batch, { &middle, &source, &last } );
+	const std::set<std::string> expected = { "/w1/t", "/w1/t/kept" };
+	EXPECT_TRUE( expected == replay.Paths );
+	EXPECT_TRUE( replay.Errors.empty() );
+}

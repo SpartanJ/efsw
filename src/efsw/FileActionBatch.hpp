@@ -372,6 +372,7 @@ class FileActionBatch {
 		std::vector<HoldLink> HoldLinks;
 		// reconcileTrees().
 		std::vector<std::pair<const FileInfo*, size_t>> LeavingFromTree;
+		std::unordered_map<std::string, const FileInfo*> UnknownAfter;
 		// dropDeletesNamedLater().
 		std::vector<size_t> NamedLater;
 		std::vector<std::string> DroppedDeletes;
