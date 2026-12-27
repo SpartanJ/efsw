@@ -33,9 +33,14 @@ DirWatcherGeneric::~DirWatcherGeneric() {
 		for ( const FileInfo& entry : DirSnap.Files )
 			if ( !entry.isDirectory() )
 				handleAction( entry.Filepath, Actions::Delete, "", entry );
-		for ( const FileInfo& entry : DirSnap.Files )
-			if ( entry.isDirectory() )
-				handleAction( entry.Filepath, Actions::Delete, "", entry );
+		for ( const FileInfo& entry : DirSnap.Files ) {
+			if ( !entry.isDirectory() )
+				continue;
+			handleAction( entry.Filepath, Actions::Delete, "", entry );
+			if ( !UnwatchedArrivals.empty() &&
+				 UnwatchedArrivals.count( FileSystem::fileNameFromPath( entry.Filepath ) ) )
+				Watch->leftUnwatched();
+		}
 	}
 
 	DirWatchMap::iterator it = Directories.begin();
@@ -196,8 +201,8 @@ void DirWatcherGeneric::watch( bool reportOwnChange ) {
 			name = FileSystem::fileNameFromPath( name );
 			if ( Directories.count( name ) )
 				Watch->gaveUpTree( *it );
-			else if ( Recursive )
-				Watch->leftUnwatched( childPath( name ) );
+			else if ( UnwatchedArrivals.erase( name ) > 0 )
+				Watch->leftUnwatched();
 			removeDirectory( ( *it ).Filepath );
 		}
 
@@ -210,7 +215,8 @@ void DirWatcherGeneric::watch( bool reportOwnChange ) {
 			if ( !watched && Recursive ) {
 				std::string old( ( *mit ).first );
 				FileSystem::dirRemoveSlashAtEnd( old );
-				Watch->leftUnwatched( childPath( FileSystem::fileNameFromPath( old ) ) );
+				if ( UnwatchedArrivals.erase( FileSystem::fileNameFromPath( old ) ) > 0 )
+					Watch->leftUnwatched();
 				createDirectory( ( *mit ).second, false );
 			}
 		}
@@ -314,7 +320,7 @@ DirWatcherGeneric* DirWatcherGeneric::createDirectory( const FileInfo& arrival,
 		if ( reportArrival )
 			handleAction( newdir, Actions::Add, "", arrival );
 		if ( Recursive )
-			Watch->arrivedUnwatched( dir );
+			UnwatchedArrivals.insert( newdir );
 		return NULL;
 	}
 
@@ -368,14 +374,6 @@ DirWatcherGeneric* DirWatcherGeneric::createDirectory( const FileInfo& arrival,
 	}
 
 	return dw;
-}
-
-std::string DirWatcherGeneric::childPath( const std::string& name ) const {
-	std::string path( DirSnap.DirectoryInfo.Filepath );
-	FileSystem::dirAddSlashAtEnd( path );
-	path += name;
-	FileSystem::dirAddSlashAtEnd( path );
-	return path;
 }
 
 void DirWatcherGeneric::removeDirectory( std::string dir ) {

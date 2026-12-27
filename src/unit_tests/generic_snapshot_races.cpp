@@ -339,3 +339,78 @@ UTEST( GenericSnapshotRaces, DirectoryMoveWaitsForHeldChangesInsideIt ) {
 	EXPECT_TRUE( expected == listener.Paths );
 	removeDirectory( root );
 }
+
+namespace {
+
+/// Renames a directory away when a file's Add is collected, in the scan that lists both: the
+/// directory is then gone before it is watched.
+class RenamingArrivalWatcher : public efsw::WatcherGeneric {
+  public:
+	using efsw::WatcherGeneric::WatcherGeneric;
+	std::string Arrival;
+	std::string Renamed;
+
+	void handleAction( const std::string& directory, const std::string& filename,
+					   efsw::Action action, const std::string& oldFilename,
+					   const efsw::FileInfo& fileInfo ) override {
+		if ( action == efsw::Actions::Add && filename == "trigger" && !Renamed.empty() ) {
+			renameFile( Arrival, Renamed );
+			Renamed.clear();
+		}
+		efsw::WatcherGeneric::handleAction( directory, filename, action, oldFilename, fileInfo );
+	}
+};
+
+// A directory arrives in a/s and leaves it before it is watched, to where the watch finds it:
+// its Delete is not paired as a move, as its tree was never watched. Whether a, unchanged
+// itself, was renamed before that Delete was found or not.
+void checkUnwatchedArrival( bool parentRenamed, int* utest_result ) {
+	const std::string root = getTemporaryDirectory() + "_generic_unwatched_left";
+	removeDirectory( root );
+	ASSERT_TRUE( createDirectory( root ) );
+	ASSERT_TRUE( createDirectory( root + "/a" ) );
+	ASSERT_TRUE( createDirectory( root + "/a/s" ) );
+	TestListener listener;
+	{
+		efsw::FileWatcher owner( true );
+		efsw::FileWatcherGeneric backend( &owner, 100 );
+		efsw::FileActionBatch batch;
+		RenamingArrivalWatcher watch( 1, root, &listener, &backend, true, true );
+		watch.SharedActionBatch = &batch;
+		auto pass = [&]() {
+			batch.beginPass();
+			watch.watch();
+			batch.scanned( &watch );
+			batch.finishPass();
+		};
+		pass();
+		ASSERT_TRUE( createDirectory( root + "/a/s/x" ) );
+		ASSERT_TRUE( createFile( root + "/a/s/trigger", "x" ) );
+		watch.Arrival = root + "/a/s/x";
+		watch.Renamed = root + "/c";
+		pass();
+		EXPECT_TRUE( watch.Renamed.empty() );
+		EXPECT_NE( -1, listener.indexOf( efsw::Actions::Add, "x" ) );
+		listener.clearEvents();
+		if ( parentRenamed )
+			ASSERT_TRUE( renameFile( root + "/a", root + "/b" ) );
+		for ( int i = 0; i < 3; i++ )
+			pass();
+		if ( parentRenamed )
+			EXPECT_NE( -1, listener.indexOf( efsw::Actions::Moved, "b" ) );
+		EXPECT_EQ( -1, listener.indexOf( efsw::Actions::Moved, "c" ) );
+		EXPECT_NE( -1, listener.indexOf( efsw::Actions::Delete, "x" ) );
+		EXPECT_NE( -1, listener.indexOf( efsw::Actions::Add, "c" ) );
+	}
+	removeDirectory( root );
+}
+
+} // namespace
+
+UTEST( GenericSnapshotRaces, UnwatchedArrivalLeavingIsNotAMove ) {
+	checkUnwatchedArrival( false, utest_result );
+}
+
+UTEST( GenericSnapshotRaces, UnwatchedArrivalLeavingARenamedDirectoryIsNotAMove ) {
+	checkUnwatchedArrival( true, utest_result );
+}

@@ -5,6 +5,7 @@
 #include <efsw/FileInfo.hpp>
 #include <efsw/WatcherGeneric.hpp>
 #include <map>
+#include <set>
 
 namespace efsw {
 
@@ -59,14 +60,16 @@ class DirWatcherGeneric {
   protected:
 	bool Deleted;
 
+	/// The names of the directories reported added that were gone before they could be
+	/// watched, renamed or deleted, until the scans report where they went. Kept with the
+	/// directory, they follow its renames and go with it. Empty but for that race.
+	std::set<std::string> UnwatchedArrivals;
+
 	/// Watches a directory that arrived. Its Add is reported unless reportArrival is false: a
 	/// directory renamed before it was watched, which the rename reports.
 	DirWatcherGeneric* createDirectory( const FileInfo& arrival, bool reportArrival = true );
 
 	void removeDirectory( std::string dir );
-
-	/// @return The path of an entry of this directory, with a final separator.
-	std::string childPath( const std::string& name ) const;
 
 	/// A link of this tree to the directory the watcher of a removed link watches, without a
 	/// watcher of its own, takes the watcher over: the target stays watched through it.
