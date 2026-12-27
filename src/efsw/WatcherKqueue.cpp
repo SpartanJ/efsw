@@ -126,9 +126,11 @@ void WatcherKqueue::addAll() {
 	struct stat directoryInfo;
 	if ( fstat( fd, &directoryInfo ) == 0 )
 		mDirectoryIdentity = FileIdentity( directoryInfo.st_dev, directoryInfo.st_ino );
+	mWatcher->directoryListed( Directory );
 
-	// Get the files and directories from the directory
-	FileInfoList files = FileSystem::filesInfoFromPath( Directory );
+	// The entries of the snapshot: those a listing of its own found, but the snapshot did not,
+	// would be watched and reported now, and again by the scan that finds them.
+	const FileInfoList files = mDirSnap.Files;
 
 	for ( const auto& fi : files ) {
 		if ( fi.isRegularFile() ) {
