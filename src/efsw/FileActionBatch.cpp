@@ -3541,6 +3541,26 @@ void FileActionBatch::deliver( FileWatchListener* listener, const Moves* moves )
 		}
 	};
 
+	// Whether the event is inside the source tree of the move that the queue waits for, collected
+	// before its departure, and the queue holds only the events that move claimed.
+	auto changesBeforeMove = [&]( const WaitingEvents& queue, size_t i ) {
+		const size_t move = blocker( queue.Events[queue.Front] );
+		if ( Moves::None == move || moves->MoveOf[move] != move )
+			return false;
+		const Event& source = mEvents[moves->SourceOf[move]];
+		if ( i > moves->SourceOf[move] || source.Owner != mEvents[i].Owner )
+			return false;
+		const std::string& path = mEvents[i].Info.Filepath;
+		const size_t length = directoryLength( source.Info.Filepath );
+		if ( path.size() < length || 0 != path.compare( 0, length, source.Info.Filepath, 0, length ) ||
+			 ( path.size() > length && path[length] != FileSystem::getOSSlash() ) )
+			return false;
+		for ( size_t k = queue.Front; k < queue.Events.size(); k++ )
+			if ( moves->MoveOf[queue.Events[k]] != move )
+				return false;
+		return true;
+	};
+
 	for ( size_t i = 0; i < mEvents.size(); i++ ) {
 		if ( waitingOwners > 0 ) {
 			auto queue = waiting.find( mEvents[i].Owner );
@@ -3553,6 +3573,16 @@ void FileActionBatch::deliver( FileWatchListener* listener, const Moves* moves )
 					 Moves::None == blocker( i ) ) {
 					process( i );
 					release( i );
+					continue;
+				}
+				// A change inside a directory that moved, found before its departure, while
+				// the queue holds only what that move reports: it happened before the move, at
+				// the paths the listener still knows.
+				if ( Moves::None == moves->MoveOf[i] && Moves::None == blocker( i ) &&
+					 changesBeforeMove( queue->second, i ) ) {
+					process( i );
+					if ( MoveState::Unresolved != state[i] )
+						release( i );
 					continue;
 				}
 				queue->second.Events.push_back( i );

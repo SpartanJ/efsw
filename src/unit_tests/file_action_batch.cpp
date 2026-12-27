@@ -4544,3 +4544,41 @@ UTEST( FileActionBatch, DeleteLeftOfAReportedDirectoryMoveWaitsForMovesOutOfIt )
 		runPass( batch, { &w1, &w2, &w3 } );
 	EXPECT_TRUE( replay.Errors.empty() );
 }
+
+// A watch reports changes inside a directory, which then moves to a watch scanned after it, and a
+// subdirectory with them moves out of it: a rescan of the first watch finds both gone. Its Delete
+// inside the directory waits for the directory's move, but the changes found before the departure
+// do not: they happened at the paths the listener still knows.
+UTEST( FileActionBatch, ChangesFoundBeforeADirectoryLeftPrecedeItsMove ) {
+	START_BATCH_TEST();
+	efsw::FileInfo tree = file.make( "n74", true );
+	efsw::FileInfo gone = file.make( "n74/n86", true );
+	efsw::FileInfo inner = file.make( "n93", true );
+	efsw::FileInfo added = file.make( "n98" );
+	ReplayListener replay;
+	RescannedWatch source( 4, batch, &replay );
+	FakeWatch destination( 5, batch, &replay );
+	replay.Paths = { "/w0/n74", "/w0/n74/n86", "/w0/n74/n93" };
+	source.report( "/w0/n74/", "n86", efsw::Actions::Delete, at( gone, "/w0/n74/n86" ) );
+	source.report( "/w0/n74/", "n93", efsw::Actions::Modified, at( inner, "/w0/n74/n93" ) );
+	source.report( "/w0/n74/n93/", "n98", efsw::Actions::Add, at( added, "/w0/n74/n93/n98" ) );
+	source.Tree = { at( inner, "/w0/n74/n93" ), at( added, "/w0/n74/n93/n98" ) };
+	source.Snapshot = { tree.identity() };
+	source.GiveUp.emplace_back( at( tree, "/w0/n74" ), std::vector<efsw::FileInfoList>() );
+	{
+		FakeWatch scratch( 6, batch, NULL );
+		scratch.report( "/w0/", "n93", efsw::Actions::Add, at( inner, "/w0/n93" ) );
+		scratch.report( "/w0/", "n74", efsw::Actions::Delete, at( tree, "/w0/n74" ) );
+		scratch.report( "/w0/n74/", "n93", efsw::Actions::Delete, at( inner, "/w0/n74/n93" ) );
+		scratch.report( "/w0/n74/n93/", "n98", efsw::Actions::Delete,
+						at( added, "/w0/n74/n93/n98" ) );
+		source.RescanNext = scratch.Next;
+		source.RescanTree = { at( inner, "/w0/n93" ), at( added, "/w0/n93/n98" ) };
+	}
+	destination.report( "/w3/", "n74", efsw::Actions::Add, at( tree, "/w3/n74" ) );
+	for ( int pass = 0; pass < 3; pass++ )
+		runPass( batch, { &source, &destination } );
+	const std::set<std::string> expected = { "/w0/n93", "/w0/n93/n98", "/w3/n74" };
+	EXPECT_TRUE( expected == replay.Paths );
+	EXPECT_TRUE( replay.Errors.empty() );
+}
