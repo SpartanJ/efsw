@@ -452,8 +452,13 @@ void WatcherKqueue::handleFolderAction( std::string filename, efsw::Action actio
 
 void WatcherKqueue::sendDirChanged() {
 	// Reported by the parent like its other entries, with the registration's ID.
-	if ( NULL != mParent )
-		mParent->handleFolderAction( Directory, Actions::Modified, "", mDirSnap.DirectoryInfo );
+	if ( NULL == mParent )
+		return;
+	// A followed link's watch watches its target: the parent's entry is the link.
+	auto link = mParent->mFollowedLinks.find( ID );
+	mParent->handleFolderAction(
+		link != mParent->mFollowedLinks.end() ? mParent->Directory + link->second : Directory,
+		Actions::Modified, "", mDirSnap.DirectoryInfo );
 }
 
 void WatcherKqueue::watch() {
