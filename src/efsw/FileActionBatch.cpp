@@ -1103,33 +1103,53 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 		}
 	}
 
-	// Registrations nested in one another report the same half, at the same path, when the
-	// inner one covers only that path: the move is the registration's that reports both halves,
-	// and the inner one keeps its half.
-	auto nestedHalves = []( const Candidates& identity ) {
-		return ( identity.Added == 1 && identity.Deleted > 1 && !identity.DeletesApart ) ||
-			   ( identity.Deleted == 1 && identity.Added > 1 && !identity.AddsApart );
+	// Registrations nested in one another report the same halves, at the same paths: each one
+	// reporting both halves gets the move, and one covering only one path keeps its half.
+	std::vector<std::pair<size_t, size_t>>& nestedPairs = mScratch.NestedPairs;
+	nestedPairs.clear();
+	auto nested = []( const Candidates& identity ) {
+		return identity.Added > 0 && identity.Deleted > 0 &&
+			   ( identity.Added > 1 || identity.Deleted > 1 ) && !identity.AddsApart &&
+			   !identity.DeletesApart;
 	};
 	bool anyNested = false;
-	candidates.forEach( [&]( const Candidates& identity ) { anyNested |= nestedHalves( identity ); } );
+	candidates.forEach( [&]( const Candidates& identity ) { anyNested |= nested( identity ); } );
 	if ( anyNested ) {
+		std::vector<size_t>& halves = mScratch.NestedHalves;
+		halves.clear();
 		for ( size_t i = 0; i < mEvents.size(); i++ ) {
 			const Event& event = mEvents[i];
-			if ( event.Info.Inode == 0 || NULL == event.Owner ||
-				 ( event.ActionType != Actions::Add && event.ActionType != Actions::Delete ) )
-				continue;
-			Candidates& identity = candidates[event.Info.identity()];
-			if ( !nestedHalves( identity ) )
-				continue;
-			if ( identity.Deleted > 1 && event.ActionType == Actions::Delete &&
-				 event.Owner == mEvents[identity.Created].Owner ) {
-				identity.Covering++;
-				identity.Removed = i;
-			} else if ( identity.Added > 1 && event.ActionType == Actions::Add &&
-						event.Owner == mEvents[identity.Removed].Owner ) {
-				identity.Covering++;
-				identity.Created = i;
+			if ( event.Info.Inode != 0 && NULL != event.Owner &&
+				 ( event.ActionType == Actions::Add || event.ActionType == Actions::Delete ) &&
+				 nested( candidates[event.Info.identity()] ) )
+				halves.push_back( i );
+		}
+		// By identity, then registration, in collection order.
+		std::stable_sort( halves.begin(), halves.end(), [&]( size_t a, size_t b ) {
+			const FileIdentity aIdentity = mEvents[a].Info.identity();
+			const FileIdentity bIdentity = mEvents[b].Info.identity();
+			if ( aIdentity < bIdentity || bIdentity < aIdentity )
+				return aIdentity < bIdentity;
+			return std::less<const Watcher*>()( mEvents[a].Owner, mEvents[b].Owner );
+		} );
+		for ( size_t begin = 0; begin < halves.size(); ) {
+			const Event& first = mEvents[halves[begin]];
+			size_t end = begin, adds = 0, deletes = 0, created = 0, removed = 0;
+			for ( ; end < halves.size() && mEvents[halves[end]].Owner == first.Owner &&
+					!( mEvents[halves[end]].Info.identity() < first.Info.identity() ||
+					   first.Info.identity() < mEvents[halves[end]].Info.identity() );
+				  end++ ) {
+				if ( mEvents[halves[end]].ActionType == Actions::Add ) {
+					adds++;
+					created = halves[end];
+				} else {
+					deletes++;
+					removed = halves[end];
+				}
 			}
+			if ( adds == 1 && deletes == 1 )
+				nestedPairs.emplace_back( created, removed );
+			begin = end;
 		}
 	}
 
@@ -1153,10 +1173,13 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 	std::vector<std::pair<size_t, size_t>>& pairs = mScratch.Pairs;
 	pairs.clear();
 	candidates.forEach( [&]( const Candidates& identity ) {
-		if ( ( ( identity.Added == 1 && identity.Deleted == 1 ) || identity.Covering == 1 ) &&
-			 !identity.RenamedInBetween && !mEvents[identity.Removed].Untracked )
+		if ( identity.Added == 1 && identity.Deleted == 1 && !identity.RenamedInBetween &&
+			 !mEvents[identity.Removed].Untracked )
 			pairs.emplace_back( identity.Created, identity.Removed );
 	} );
+	for ( const auto& pair : nestedPairs )
+		if ( !mEvents[pair.second].Untracked )
+			pairs.push_back( pair );
 	std::sort( pairs.begin(), pairs.end(),
 			   [&]( const std::pair<size_t, size_t>& a, const std::pair<size_t, size_t>& b ) {
 				   const bool aDirectory = mEvents[a.second].Info.isDirectory();
@@ -1172,14 +1195,17 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 				   return a.first < b.first;
 			   } );
 
-	// The moved directories, by their paths without a final separator, at the source and at the
-	// destination. The events inside a moved directory belong to the deepest one, unless part of
-	// another move: a directory renamed or relocated inside a tree moved as a whole takes its
-	// contents back from it.
-	std::unordered_map<std::string, size_t> movedSources, movedDestinations;
-	auto enclosingMove = []( const std::unordered_map<std::string, size_t>& moved,
-							 const std::string& path ) {
-		return enclosingRoot( moved, path, Moves::None );
+	// The moved directories, by the registration reporting the half, then by their paths without
+	// a final separator, at the source and at the destination. The events of that registration
+	// inside a moved directory belong to the deepest one, unless part of another move: a
+	// directory renamed or relocated inside a tree moved as a whole takes its contents back from
+	// it. Those of a registration nested in it are its own.
+	typedef std::map<const Watcher*, std::unordered_map<std::string, size_t>> MovedDirectories;
+	MovedDirectories movedSources, movedDestinations;
+	auto enclosingMove = []( const MovedDirectories& moved, const Event& event ) {
+		auto owned = moved.find( event.Owner );
+		return owned == moved.end() ? Moves::None
+									: enclosingRoot( owned->second, event.Info.Filepath, Moves::None );
 	};
 
 	// Whether an entry keeps its path relative to the directory move that encloses both of its
@@ -1225,7 +1251,7 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 	auto arrivedInComparedTree = [&]( size_t position ) {
 		if ( comparedTrees.empty() )
 			return Moves::None;
-		const size_t move = enclosingMove( movedDestinations, mEvents[position].Info.Filepath );
+		const size_t move = enclosingMove( movedDestinations, mEvents[position] );
 		return Moves::None != move && comparedTrees[move] &&
 					   ( move >= mPassReleased ||
 						 ( mEvents[position].ArrivalChange && position < mPassReleased ) ) &&
@@ -1269,10 +1295,8 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 		const size_t deleted = pair.second;
 		if ( Moves::None != arrivedInComparedTree( deleted ) )
 			continue;
-		const size_t enclosingSource =
-			enclosingMove( movedSources, mEvents[deleted].Info.Filepath );
-		const size_t enclosingDestination =
-			enclosingMove( movedDestinations, mEvents[created].Info.Filepath );
+		const size_t enclosingSource = enclosingMove( movedSources, mEvents[deleted] );
+		const size_t enclosingDestination = enclosingMove( movedDestinations, mEvents[created] );
 		if ( Moves::None != enclosingSource && enclosingSource == enclosingDestination &&
 			 ( ( !comparedTrees.empty() && comparedTrees[enclosingSource] ) ||
 			   keepsRelativePath( enclosingSource, deleted, created ) ) )
@@ -1319,9 +1343,9 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 
 		if ( source.Info.isDirectory() ) {
 			firstArrival = std::min( firstArrival, created );
-			movedSources[source.Info.Filepath.substr(
+			movedSources[source.Owner][source.Info.Filepath.substr(
 				0, directoryLength( source.Info.Filepath ) )] = created;
-			movedDestinations[destination.Info.Filepath.substr(
+			movedDestinations[destination.Owner][destination.Info.Filepath.substr(
 				0, directoryLength( destination.Info.Filepath ) )] = created;
 			if ( !mSourceTrees.empty() && comparesTrees( deleted, created ) ) {
 				if ( comparedTrees.empty() )
@@ -1339,8 +1363,7 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 	if ( !movedSources.empty() )
 		for ( size_t i = 0; i < mEvents.size(); i++ )
 			if ( moves.MoveOf[i] == i ) {
-				const size_t enclosing =
-					enclosingMove( movedSources, mEvents[moves.SourceOf[i]].Info.Filepath );
+				const size_t enclosing = enclosingMove( movedSources, mEvents[moves.SourceOf[i]] );
 				if ( Moves::None != enclosing && enclosing != i )
 					moves.Within[i] = enclosing;
 			}
@@ -1348,8 +1371,19 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 	// The Deletes and Adds inside the moved directories, by the deepest one, each directory
 	// looked up once.
 	if ( !movedSources.empty() ) {
-		NearestDirectory<size_t> sourceOwners( movedSources, Moves::None );
-		NearestDirectory<size_t> destinationOwners( movedDestinations, Moves::None );
+		std::map<const Watcher*, NearestDirectory<size_t>> sourceMoves, destinationMoves;
+		for ( const auto& owned : movedSources )
+			sourceMoves.emplace( owned.first,
+								 NearestDirectory<size_t>( owned.second, Moves::None ) );
+		for ( const auto& owned : movedDestinations )
+			destinationMoves.emplace( owned.first,
+									  NearestDirectory<size_t>( owned.second, Moves::None ) );
+		// The deepest directory move of the event's registration containing it.
+		auto moveOf = []( std::map<const Watcher*, NearestDirectory<size_t>>& moved,
+						  const Event& event ) {
+			auto owned = moved.find( event.Owner );
+			return owned == moved.end() ? Moves::None : owned->second.of( event.Info.Filepath );
+		};
 		for ( size_t i = 0; i < mEvents.size(); i++ ) {
 			// A rescan's change belongs to the arriving tree even when that tree already moved
 			// again and cannot be compared yet. Preserve that fact through a hold: looking up
@@ -1357,9 +1391,8 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 			if ( i > firstArrival && i >= mPassReleased &&
 				 ( Actions::Delete == mEvents[i].ActionType ||
 				   Actions::Moved == mEvents[i].ActionType ) ) {
-				const size_t arrival = destinationOwners.of( mEvents[i].Info.Filepath );
-				if ( Moves::None != arrival && arrival < i &&
-					 mEvents[i].Owner == mEvents[arrival].Owner )
+				const size_t arrival = moveOf( destinationMoves, mEvents[i] );
+				if ( Moves::None != arrival && arrival < i )
 					mEvents[i].ArrivalChange = true;
 			}
 			if ( Moves::None != moves.MoveOf[i] )
@@ -1367,7 +1400,7 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 			if ( Actions::Delete == mEvents[i].ActionType ) {
 				// Not a Delete held from the previous pass inside a directory whose own Delete
 				// came in this one: it happened before the directory left, and comes before it.
-				size_t move = sourceOwners.of( mEvents[i].Info.Filepath );
+				size_t move = moveOf( sourceMoves, mEvents[i] );
 				if ( Moves::None == move ) {
 					move = arrivedInComparedTree( i );
 					if ( Moves::None != move )
@@ -1379,7 +1412,7 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 			} else if ( Actions::Add == mEvents[i].ActionType ) {
 				// Not for a move held from the previous pass, compared with the tree it arrived
 				// with: what its watch added inside it since follows it.
-				const size_t move = destinationOwners.of( mEvents[i].Info.Filepath );
+				const size_t move = moveOf( destinationMoves, mEvents[i] );
 				if ( Moves::None == move || move >= mPassReleased || i < mPassReleased )
 					moves.MoveOf[i] = move;
 			} else if ( Actions::Moved == mEvents[i].ActionType && !comparedTrees.empty() ) {
@@ -1387,7 +1420,7 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 				// reports it, from the tree the directory left. Not for a move held from the
 				// previous pass, compared with the tree it arrived with: its renames since
 				// follow it.
-				const size_t move = destinationOwners.of( mEvents[i].Info.Filepath );
+				const size_t move = moveOf( destinationMoves, mEvents[i] );
 				if ( Moves::None != move && comparedTrees[move] &&
 					 ( move >= mPassReleased ||
 					   ( mEvents[i].ArrivalChange && i < mPassReleased ) ) ) {
@@ -1402,18 +1435,26 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 
 void FileActionBatch::followEnclosingMoves( Moves& moves ) {
 	const size_t count = mEvents.size();
-	// The directory moves by their destination, each with the one enclosing it.
-	std::unordered_map<std::string, size_t> destinations;
+	// The directory moves by the registration of their destination, then by their destination,
+	// each with the one of that registration enclosing it.
+	std::map<const Watcher*, std::unordered_map<std::string, size_t>> destinations;
 	for ( size_t move = 0; move < count; move++ )
 		if ( moves.MoveOf[move] == move && mEvents[move].Info.isDirectory() )
-			destinations[mEvents[move].Info.Filepath.substr(
+			destinations[mEvents[move].Owner][mEvents[move].Info.Filepath.substr(
 				0, directoryLength( mEvents[move].Info.Filepath ) )] = move;
 	if ( destinations.empty() )
 		return;
-	NearestDirectory<size_t> enclosing( destinations, Moves::None );
+	std::map<const Watcher*, NearestDirectory<size_t>> nearest;
+	for ( const auto& owned : destinations )
+		nearest.emplace( owned.first, NearestDirectory<size_t>( owned.second, Moves::None ) );
+	auto enclosing = [&nearest]( const Event& event ) {
+		auto owned = nearest.find( event.Owner );
+		return owned == nearest.end() ? Moves::None : owned->second.of( event.Info.Filepath );
+	};
 	std::unordered_map<size_t, size_t> outer;
-	for ( const auto& destination : destinations )
-		outer[destination.second] = enclosing.of( mEvents[destination.second].Info.Filepath );
+	for ( const auto& owned : destinations )
+		for ( const auto& destination : owned.second )
+			outer[destination.second] = enclosing( mEvents[destination.second] );
 
 	// For each event, the deepest directory move after it whose destination contains it. That
 	// move follows the moves enclosing it the same way, so all of them come first. Deletes
@@ -1424,7 +1465,7 @@ void FileActionBatch::followEnclosingMoves( Moves& moves ) {
 	for ( size_t i = 0; i < count; i++ ) {
 		if ( mEvents[i].ActionType == Actions::Delete || mEvents[i].Info.Filepath.empty() )
 			continue;
-		for ( size_t move = enclosing.of( mEvents[i].Info.Filepath ); Moves::None != move;
+		for ( size_t move = enclosing( mEvents[i] ); Moves::None != move;
 			  move = outer.at( move ) ) {
 			if ( move > i ) {
 				after[i] = move;

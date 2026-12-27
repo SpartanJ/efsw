@@ -1505,6 +1505,27 @@ UTEST( CrossWatchMoves, NestedWatchStillSeesItsHalf ) {
 	EXPECT_EQ( -1, outerListener.indexOf( efsw::Actions::Delete, "dir" ) );
 	EXPECT_EQ( -1, outerListener.indexOf( efsw::Actions::Add, "kept.txt" ) );
 	EXPECT_EQ( -1, outerListener.indexOf( efsw::Actions::Delete, "kept.txt" ) );
+	// The inner watch keeps what left with the directory.
+	EXPECT_TRUE( innerListener.waitForActions( efsw::Actions::Delete, "kept.txt" ) );
+
+	// A move both watches cover: each gets it.
+	EXPECT_TRUE( createDirectory( outer + "/inner/a" ) );
+	EXPECT_TRUE( createDirectory( outer + "/inner/b" ) );
+	EXPECT_TRUE( innerListener.waitForActions( efsw::Actions::Add, "b" ) );
+	EXPECT_TRUE( outerListener.waitForActions( efsw::Actions::Add, "b" ) );
+	EXPECT_TRUE( createFile( outer + "/inner/a/both.txt", "x" ) );
+	EXPECT_TRUE( innerListener.waitForActions( efsw::Actions::Add, "both.txt" ) );
+	EXPECT_TRUE( outerListener.waitForActions( efsw::Actions::Add, "both.txt" ) );
+	EXPECT_TRUE( waitForAllPending( innerListener, outer + "/inner" ) );
+	EXPECT_TRUE( waitForAllPending( outerListener, outer ) );
+	innerListener.clearEvents();
+	outerListener.clearEvents();
+	EXPECT_TRUE( renameFile( outer + "/inner/a/both.txt", outer + "/inner/b/both.txt" ) );
+	for ( TestListener* listener : { &innerListener, &outerListener } ) {
+		EXPECT_TRUE( listener->waitForActions( efsw::Actions::Moved, "both.txt" ) );
+		EXPECT_EQ( -1, listener->indexOf( efsw::Actions::Add, "both.txt" ) );
+		EXPECT_EQ( -1, listener->indexOf( efsw::Actions::Delete, "both.txt" ) );
+	}
 
 	watcher.removeWatch( innerId );
 	watcher.removeWatch( outerId );

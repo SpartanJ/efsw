@@ -4683,3 +4683,114 @@ UTEST( FileActionBatch, NestedWatchOfTheDestinationKeepsItsAddAndTheOuterGetsThe
 	checkNestedHalf( false, false, utest_result );
 	checkNestedHalf( false, true, utest_result );
 }
+
+// An outer registration covers both paths of a move, one nested in it the source, another the
+// destination: the outer gets the move, each nested one its half.
+UTEST( FileActionBatch, NestedWatchesOfBothHalvesKeepThemAndTheOuterGetsTheMove ) {
+	for ( int order = 0; order < 2; order++ ) {
+		START_BATCH_TEST();
+		TestListener outerListener, sourceListener, destinationListener;
+		FakeWatch outer( 4, batch, &outerListener );
+		FakeWatch source( 5, batch, &sourceListener );
+		FakeWatch destination( 6, batch, &destinationListener );
+		outer.report( "/w/src/", "file.txt", efsw::Actions::Delete, file.Info );
+		outer.report( "/w/dst/", "file.txt", efsw::Actions::Add, file.Info );
+		source.report( "/w/src/", "file.txt", efsw::Actions::Delete, file.Info );
+		destination.report( "/w/dst/", "file.txt", efsw::Actions::Add, file.Info );
+		for ( int pass = 0; pass < 3; pass++ )
+			runPass( batch, order ? std::vector<FakeWatch*>{ &source, &destination, &outer }
+								  : std::vector<FakeWatch*>{ &outer, &source, &destination } );
+		EXPECT_EQ( 1u, outerListener.getEventCount() );
+		EXPECT_NE( -1, outerListener.indexOf( efsw::Actions::Moved, "file.txt" ) );
+		EXPECT_EQ( 1u, sourceListener.getEventCount() );
+		EXPECT_NE( -1, sourceListener.indexOf( efsw::Actions::Delete, "file.txt" ) );
+		EXPECT_EQ( 1u, destinationListener.getEventCount() );
+		EXPECT_NE( -1, destinationListener.indexOf( efsw::Actions::Add, "file.txt" ) );
+	}
+}
+
+// Two registrations, one nested in the other, both cover both paths of a move: each gets it.
+UTEST( FileActionBatch, NestedWatchesCoveringBothHalvesEachGetTheMove ) {
+	for ( int order = 0; order < 2; order++ ) {
+		START_BATCH_TEST();
+		TestListener outerListener, innerListener;
+		FakeWatch outer( 4, batch, &outerListener );
+		FakeWatch inner( 5, batch, &innerListener );
+		for ( FakeWatch* watch : { &outer, &inner } ) {
+			watch->report( "/w/in/src/", "file.txt", efsw::Actions::Delete, file.Info );
+			watch->report( "/w/in/dst/", "file.txt", efsw::Actions::Add, file.Info );
+		}
+		for ( int pass = 0; pass < 3; pass++ )
+			runPass( batch, order ? std::vector<FakeWatch*>{ &inner, &outer }
+								  : std::vector<FakeWatch*>{ &outer, &inner } );
+		for ( TestListener* each : { &outerListener, &innerListener } ) {
+			EXPECT_EQ( 1u, each->getEventCount() );
+			EXPECT_NE( -1, each->indexOf( efsw::Actions::Moved, "file.txt" ) );
+		}
+	}
+}
+
+// The same, for a directory with a file: each gets the directory's move alone.
+UTEST( FileActionBatch, NestedWatchesCoveringAMovedDirectoryEachGetItsMove ) {
+	for ( int order = 0; order < 2; order++ ) {
+		START_BATCH_TEST();
+		const efsw::FileInfo directory = file.make( "dir", true );
+		TestListener outerListener, innerListener;
+		FakeWatch outer( 4, batch, &outerListener );
+		FakeWatch inner( 5, batch, &innerListener );
+		for ( FakeWatch* watch : { &outer, &inner } ) {
+			watch->report( "/w/in/src/", "dir", efsw::Actions::Delete, directory );
+			watch->report( "/w/in/src/dir/", "file.txt", efsw::Actions::Delete, file.Info );
+			watch->report( "/w/in/dst/", "dir", efsw::Actions::Add, directory );
+			watch->report( "/w/in/dst/dir/", "file.txt", efsw::Actions::Add, file.Info );
+		}
+		for ( int pass = 0; pass < 3; pass++ )
+			runPass( batch, order ? std::vector<FakeWatch*>{ &inner, &outer }
+								  : std::vector<FakeWatch*>{ &outer, &inner } );
+		for ( TestListener* each : { &outerListener, &innerListener } ) {
+			EXPECT_EQ( 1u, each->getEventCount() );
+			EXPECT_NE( -1, each->indexOf( efsw::Actions::Moved, "dir" ) );
+		}
+	}
+}
+
+namespace {
+
+// A directory with a file moves inside an outer registration, while one nested in it covers
+// only the source, or only the destination: the outer gets the directory's move alone, the
+// nested one the directory's half and the file's.
+void checkNestedDirectoryHalf( bool innerHasTheSource, bool innerFirst, int* utest_result ) {
+	START_BATCH_TEST();
+	const efsw::FileInfo directory = file.make( "dir", true );
+	TestListener outerListener, innerListener;
+	FakeWatch outer( 4, batch, &outerListener );
+	FakeWatch inner( 5, batch, &innerListener );
+	outer.report( "/w/inner/", "dir", efsw::Actions::Delete, directory );
+	outer.report( "/w/inner/dir/", "file.txt", efsw::Actions::Delete, file.Info );
+	outer.report( "/w/other/", "dir", efsw::Actions::Add, directory );
+	outer.report( "/w/other/dir/", "file.txt", efsw::Actions::Add, file.Info );
+	const efsw::Action half = innerHasTheSource ? efsw::Actions::Delete : efsw::Actions::Add;
+	const std::string innerDirectory = innerHasTheSource ? "/w/inner/" : "/w/other/";
+	inner.report( innerDirectory, "dir", half, directory );
+	inner.report( innerDirectory + "dir/", "file.txt", half, file.Info );
+	for ( int pass = 0; pass < 3; pass++ )
+		runPass( batch, innerFirst ? std::vector<FakeWatch*>{ &inner, &outer }
+								   : std::vector<FakeWatch*>{ &outer, &inner } );
+	EXPECT_EQ( 1u, outerListener.getEventCount() );
+	EXPECT_NE( -1, outerListener.indexOf( efsw::Actions::Moved, "dir" ) );
+	EXPECT_EQ( 2u, innerListener.getEventCount() );
+	EXPECT_NE( -1, innerListener.indexOf( half, "dir" ) );
+	EXPECT_NE( -1, innerListener.indexOf( half, "file.txt" ) );
+}
+
+} // namespace
+
+UTEST( FileActionBatch, NestedWatchOfAMovedDirectorysSourceKeepsTheDeletesInside ) {
+	checkNestedDirectoryHalf( true, false, utest_result );
+	checkNestedDirectoryHalf( true, true, utest_result );
+}
+
+UTEST( FileActionBatch, NestedWatchOfAMovedDirectorysDestinationKeepsTheAddsInside ) {
+	checkNestedDirectoryHalf( false, false, utest_result );
+	checkNestedDirectoryHalf( false, true, utest_result );
+}

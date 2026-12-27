@@ -143,9 +143,6 @@ class FileActionBatch {
 		/// Whether its Adds, or its Deletes, are at more than one path.
 		bool AddsApart{ false };
 		bool DeletesApart{ false };
-		/// Of the halves at one path that nested registrations report, those of the registration
-		/// that reports the other half too.
-		size_t Covering{ 0 };
 	};
 
 	/// Values by identity, in a hash table kept from pass to pass: clearing it keeps its memory,
@@ -403,6 +400,9 @@ class FileActionBatch {
 		std::vector<FileIdentity> Later;
 		IdentityTable<Candidates> MoveCandidates;
 		std::vector<std::pair<size_t, size_t>> Pairs;
+		/// The halves nested registrations report, and the moves of each registration in them.
+		std::vector<size_t> NestedHalves;
+		std::vector<std::pair<size_t, size_t>> NestedPairs;
 		// followEnclosingMoves().
 		std::vector<size_t> After;
 		std::vector<size_t> FollowerStart;
