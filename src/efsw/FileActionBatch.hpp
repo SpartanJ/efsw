@@ -370,6 +370,9 @@ class FileActionBatch {
 		std::vector<HoldLink> HoldLinks;
 		// reconcileTrees().
 		std::vector<std::pair<const FileInfo*, size_t>> LeavingFromTree;
+		// dropDeletesNamedLater().
+		std::vector<size_t> NamedLater;
+		std::vector<std::string> DroppedDeletes;
 		std::unordered_set<size_t> Staying;
 		// matchMoves().
 		std::unordered_map<std::string, std::vector<size_t>> AddsAt;
@@ -510,6 +513,10 @@ class FileActionBatch {
 	/// Scans again the watches scanned before a compared directory move whose tree lost
 	/// entries: an entry that left it after their scan, to one of them, is found by the rescan.
 	/// @return True when a watch was scanned again.
+	/// The Deletes of a compared tree's changes that later events of its destination still name,
+	/// delivered on their own: the rescan's own Deletes report them, after those events.
+	void dropDeletesNamedLater( Moves& moves, size_t move, TreeChanges& changes );
+
 	bool rescanBeforeMovedTrees( const Moves& moves );
 
 	/// @return Whether an entry of the tree a compared directory move left is neither in the tree

@@ -862,6 +862,73 @@ bool FileActionBatch::destinationTree( size_t move, std::vector<const FileInfo*>
 	return true;
 }
 
+void FileActionBatch::dropDeletesNamedLater( Moves& moves, size_t move, TreeChanges& changes ) {
+	// The events after the move, of its registration, that are delivered on their own and name
+	// paths inside the tree: collected before a rescan of the pass found some of it gone.
+	const Event& arrival = mEvents[move];
+	const std::string& root = changes.DestinationRoot;
+	std::vector<size_t>& later = mScratch.NamedLater;
+	later.clear();
+	for ( size_t j = move + 1; j < mEvents.size(); j++ ) {
+		const Event& event = mEvents[j];
+		if ( event.Owner == arrival.Owner && !event.Canceled && moves.MoveOf[j] != move &&
+			 event.Info.Filepath.size() > root.size() &&
+			 event.Info.Filepath[root.size()] == FileSystem::getOSSlash() &&
+			 0 == event.Info.Filepath.compare( 0, root.size(), root ) )
+			later.push_back( j );
+	}
+	if ( later.empty() )
+		return;
+	auto within = []( const std::string& path, const std::string& directory ) {
+		const size_t length = directoryLength( directory );
+		return directoryLength( path ) >= length &&
+			   0 == path.compare( 0, length, directory, 0, length ) &&
+			   ( directoryLength( path ) == length || path[length] == FileSystem::getOSSlash() );
+	};
+	// A Delete they name is the rescan's own, delivered at its position, after them, with what
+	// is inside it: the tree's changes no longer report it.
+	std::vector<std::string>& dropped = mScratch.DroppedDeletes;
+	dropped.clear();
+	for ( const TreeChange& change : changes.Changes ) {
+		if ( Actions::Delete != change.ActionType )
+			continue;
+		const std::string path = changes.pathFor( change );
+		size_t last = Moves::None;
+		for ( size_t j : later )
+			if ( within( mEvents[j].Info.Filepath, path ) )
+				last = j;
+		if ( Moves::None == last )
+			continue;
+		for ( size_t k = last + 1; k < mEvents.size(); k++ ) {
+			const Event& event = mEvents[k];
+			if ( moves.MoveOf[k] == move && Actions::Delete == event.ActionType &&
+				 event.Info.identity() == change.Entry->identity() &&
+				 samePath( event.Info.Filepath, path ) ) {
+				dropped.push_back( path );
+				break;
+			}
+		}
+	}
+	if ( dropped.empty() )
+		return;
+	auto inDropped = [&]( const std::string& path ) {
+		for ( const std::string& directory : dropped )
+			if ( within( path, directory ) )
+				return true;
+		return false;
+	};
+	changes.Changes.erase( std::remove_if( changes.Changes.begin(), changes.Changes.end(),
+										   [&]( const TreeChange& change ) {
+											   return Actions::Delete == change.ActionType &&
+													  inDropped( changes.pathFor( change ) );
+										   } ),
+						   changes.Changes.end() );
+	for ( size_t k = move + 1; k < mEvents.size(); k++ )
+		if ( moves.MoveOf[k] == move && Actions::Delete == mEvents[k].ActionType &&
+			 inDropped( mEvents[k].Info.Filepath ) )
+			moves.MoveOf[k] = Moves::None;
+}
+
 bool FileActionBatch::rescanBeforeMovedTrees( const Moves& moves ) {
 	std::vector<bool>& rescanned = mScratch.Rescanned;
 	const size_t count = rescanned.size();
@@ -2937,6 +3004,7 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 			if ( left != leftTree.end() )
 				change.Leaving = left->second;
 		}
+		dropDeletesNamedLater( moves, move, changes );
 		if ( changes.Changes.empty() )
 			moves.Followers.erase( move );
 	}

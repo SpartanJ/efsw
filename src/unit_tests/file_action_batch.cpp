@@ -4223,3 +4223,108 @@ UTEST( FileActionBatch, UntrackedDirectoryIsNotPairedAsAMove ) {
 	EXPECT_LT( deleted, added );
 	EXPECT_LT( added, listener.indexOf( efsw::Actions::Add, "n5" ) );
 }
+
+namespace {
+
+/// Replays the events on a set of paths, as a listener keeping a tree would.
+class ReplayListener : public efsw::FileWatchListener {
+  public:
+	std::set<std::string> Paths;
+	std::vector<std::string> Events;
+
+	void handleFileAction( efsw::WatchID, const std::string& dir, const std::string& filename,
+						   efsw::Action action, const std::string& oldFilename ) override {
+		const char slash = efsw::FileSystem::getOSSlash();
+		const std::string directory( !dir.empty() && dir.back() != slash ? dir + slash : dir );
+		const std::string path( directory + filename );
+		Events.push_back( std::to_string( action ) + " " + path + " " + oldFilename );
+		if ( efsw::Actions::Add == action ) {
+			Paths.insert( path );
+		} else if ( efsw::Actions::Delete == action ) {
+			erase( path );
+		} else if ( efsw::Actions::Moved == action ) {
+			const std::string from( !oldFilename.empty() && oldFilename[0] == slash
+										? oldFilename
+										: directory + oldFilename );
+			std::vector<std::string> moved;
+			for ( const std::string& known : Paths )
+				if ( known == from || 0 == known.compare( 0, from.size() + 1, from + slash ) )
+					moved.push_back( path + known.substr( from.size() ) );
+			erase( from );
+			Paths.insert( path );
+			Paths.insert( moved.begin(), moved.end() );
+		}
+	}
+
+  private:
+	void erase( const std::string& path ) {
+		const char slash = efsw::FileSystem::getOSSlash();
+		for ( auto it = Paths.begin(); it != Paths.end(); )
+			if ( *it == path || 0 == it->compare( 0, path.size() + 1, path + slash ) )
+				it = Paths.erase( it );
+			else
+				++it;
+	}
+};
+
+/// A fake watch whose second scan, a rescan during the pass, finds other events and a changed
+/// tree.
+class RescannedWatch : public FakeWatch {
+  public:
+	std::vector<Pending> RescanNext;
+	std::vector<efsw::FileInfo> RescanTree;
+
+	using FakeWatch::FakeWatch;
+
+	void watch() override {
+		if ( 1 == Scans ) {
+			Next = std::move( RescanNext );
+			Tree = std::move( RescanTree );
+		}
+		FakeWatch::watch();
+	}
+};
+
+} // namespace
+
+// A directory arrives in a watch, which reports changes inside a subdirectory of it, a file moved
+// in from the directory's source watch among them. A rescan of the destination during the pass
+// finds the subdirectory gone, so the arriving tree's comparison reports it deleted. That Delete
+// must come after the changes inside the subdirectory, which name it.
+UTEST( FileActionBatch, ArrivingTreeDeleteWaitsForChangesInsideIt ) {
+	START_BATCH_TEST();
+	efsw::FileInfo tree = file.make( "n37", true );
+	efsw::FileInfo kept = file.make( "n37/n36", true );
+	efsw::FileInfo gone = file.make( "n37/n10", true );
+	efsw::FileInfo moved = file.make( "f" );
+	ReplayListener replay;
+	RescannedWatch destination( 4, batch, &replay );
+	FakeWatch source( 5, batch, &replay );
+	replay.Paths = { slashes( "/src/n37" ), slashes( "/src/n37/n36" ), slashes( "/src/n37/n10" ),
+					 slashes( "/src/f" ) };
+	destination.Tree = { at( kept, "/dst/n37/n36" ), at( gone, "/dst/n37/n10" ),
+						 at( moved, "/dst/n37/n10/f" ) };
+	destination.Snapshot = { moved.identity() };
+	destination.report( "/dst/", "n37", efsw::Actions::Add, tree );
+	destination.report( "/dst/n37/", "n10", efsw::Actions::Modified, gone );
+	destination.report( "/dst/n37/n10/", "f", efsw::Actions::Add, moved );
+	// The rescan: the subdirectory went away since, and f with it.
+	destination.RescanTree = { at( kept, "/dst/n37/n36" ) };
+	{
+		FakeWatch scratch( 6, batch, NULL );
+		scratch.report( "/dst/n37/", "n10", efsw::Actions::Delete, gone );
+		destination.RescanNext = scratch.Next;
+	}
+	std::vector<efsw::FileInfoList> evidence( 1 );
+	evidence[0].push_back( at( kept, "/src/n37/n36" ) );
+	evidence[0].push_back( at( gone, "/src/n37/n10" ) );
+	source.report( "/src/", "f", efsw::Actions::Delete, moved );
+	source.report( "/src/", "n37", efsw::Actions::Delete, tree );
+	source.GiveUp.emplace_back( at( tree, "/src/n37" ), std::move( evidence ) );
+	for ( int pass = 0; pass < 3; pass++ )
+		runPass( batch, { &destination, &source } );
+	const std::set<std::string> expected = { slashes( "/dst/n37" ), slashes( "/dst/n37/n36" ) };
+	EXPECT_TRUE( expected == replay.Paths );
+	// The rescan that found the subdirectory gone ran.
+	EXPECT_EQ( 4, destination.Scans );
+}
