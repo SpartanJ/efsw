@@ -3248,10 +3248,17 @@ void FileActionBatch::deliver( FileWatchListener* listener, const Moves* moves )
 	// By event, its prerequisite range in dependencies, or None.
 	std::vector<std::pair<size_t, size_t>>& prerequisites = mScratch.Prerequisites;
 	prerequisites.clear();
+	// A directory move whose Add was reported otherwise: what remains of it is its source's
+	// Delete, which waits for the moves out of it as well.
+	auto onlyDeletes = [&]( size_t i ) {
+		return moves->MoveOf[i] == i && ( mEvents[i].Canceled || mEvents[i].Superseded );
+	};
 	bool deletesDirectories = false;
 	for ( size_t i = 0; i < mEvents.size() && !deletesDirectories; i++ )
-		deletesDirectories = Actions::Delete == mEvents[i].ActionType &&
-							 Moves::None == moves->MoveOf[i] && mEvents[i].Info.isDirectory();
+		deletesDirectories = ( ( Actions::Delete == mEvents[i].ActionType &&
+								 Moves::None == moves->MoveOf[i] ) ||
+							   onlyDeletes( i ) ) &&
+							 mEvents[i].Info.isDirectory();
 	if ( deletesDirectories ) {
 		std::vector<std::pair<const std::string*, size_t>>& sources = mScratch.Sources;
 		sources.clear();
@@ -3296,14 +3303,17 @@ void FileActionBatch::deliver( FileWatchListener* listener, const Moves* moves )
 		};
 		for ( size_t i = 0; i < mEvents.size(); i++ ) {
 			const Event& event = mEvents[i];
+			const bool broken = onlyDeletes( i );
 			const bool deleted =
-				Actions::Delete == event.ActionType && Moves::None == moves->MoveOf[i];
+				( Actions::Delete == event.ActionType && Moves::None == moves->MoveOf[i] ) ||
+				broken;
 			if ( !event.Info.isDirectory() || ( !deleted && moves->MoveOf[i] != i ) )
 				continue;
 			// The paths below the directory start with it and a separator: they sort from
 			// there up to the same path with the separator's successor.
-			const std::string& path =
-				deleted ? event.Info.Filepath : mEvents[moves->SourceOf[i]].Info.Filepath;
+			const std::string& path = deleted && !broken
+										  ? event.Info.Filepath
+										  : mEvents[moves->SourceOf[i]].Info.Filepath;
 			const size_t begin = deleted ? deletes : 0;
 			const size_t end = deleted ? sources.size() : deletes;
 			const unsigned char separator = FileSystem::getOSSlash();

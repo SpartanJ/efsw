@@ -4474,3 +4474,73 @@ UTEST( FileActionBatch, SplitMovesDoNotReportAgainWhatAnAddedDirectoryHeld ) {
 		runPass( batch, { &w1, &w2, &w3 } );
 	EXPECT_TRUE( replay.Errors.empty() );
 }
+
+// A directory moves on inside a tree that moves to another watch, while entries of it move to a
+// third one: the tree's changes report it added, and its Delete at the source is held to the next
+// pass with the departures from it. There what remains of its move is that Delete: it waits for
+// the moves out of it, or the listener would no longer find their sources.
+UTEST( FileActionBatch, DeleteLeftOfAReportedDirectoryMoveWaitsForMovesOutOfIt ) {
+	START_BATCH_TEST();
+	auto dir = [&]( const char* name ) { return file.make( name, true ); };
+	auto f = [&]( const char* name ) { return file.make( name ); };
+	efsw::FileInfo n124 = dir( "n124" ), n152 = dir( "n152" ), n176 = dir( "n176" ), n136 = dir( "n136" ),
+				   n97 = dir( "n97" ), n156 = dir( "n156" ), n151 = dir( "n151" ), n135 = dir( "n135" ),
+				   n98 = dir( "n98" ), n122 = dir( "n122" ), n180 = dir( "n180" ), n106 = dir( "n106" );
+	efsw::FileInfo n83 = f( "n83" ), n107 = f( "n107" ), n166 = f( "n166" ), n125 = f( "n125" ),
+				   n111 = f( "n111" ), n113 = f( "n113" ), n163 = f( "n163" );
+	ReplayListener replay;
+	FakeWatch w1( 1, batch, &replay );
+	FakeWatch w2( 2, batch, &replay );
+	FakeWatch w3( 3, batch, &replay );
+	replay.Paths = { "/w1/n106", "/w2/n124", "/w2/n124/n111", "/w2/n124/n152", "/w2/n124/n152/n156",
+					 "/w2/n97", "/w2/n97/n116", "/w2/n97/n116/n135", "/w2/n97/n116/n136",
+					 "/w2/n97/n116/n136/n107", "/w2/n97/n116/n136/n113", "/w2/n97/n116/n136/n166",
+					 "/w2/n97/n151", "/w2/n97/n151/n125", "/w3/n98", "/w3/n98/n163", "/w3/n98/n83",
+					 "/w3/n98/n122" };
+	auto add = [&]( FakeWatch& w, const char* path, efsw::Action action, const efsw::FileInfo& info ) {
+		std::string p( path );
+		const size_t slash = p.rfind( '/' );
+		w.report( p.substr( 0, slash + 1 ), p.substr( slash + 1 ), action, at( info, p ) );
+	};
+	const efsw::Action A = efsw::Actions::Add, D = efsw::Actions::Delete, M = efsw::Actions::Modified;
+	add( w1, "/w1/n178", A, n124 );
+	add( w1, "/w1/n178/n152", A, n152 );
+	add( w1, "/w1/n178/n152/n83", A, n83 );
+	add( w1, "/w1/n178/n152/n176", A, n176 );
+	add( w1, "/w1/n178/n152/n176/n136", A, n136 );
+	add( w1, "/w1/n178/n152/n176/n136/n107", A, n107 );
+	add( w1, "/w1/n178/n152/n176/n136/n166", A, n166 );
+	add( w1, "/w1/n178/n152/n176/n136/n181", A, n125 );
+	add( w1, "/w1/n106", M, n106 );
+	w1.Tree = { at( n152, "/w1/n178/n152" ), at( n83, "/w1/n178/n152/n83" ),
+				at( n176, "/w1/n178/n152/n176" ), at( n136, "/w1/n178/n152/n176/n136" ),
+				at( n107, "/w1/n178/n152/n176/n136/n107" ), at( n166, "/w1/n178/n152/n176/n136/n166" ),
+				at( n125, "/w1/n178/n152/n176/n136/n181" ) };
+	add( w2, "/w2/n97", M, n97 );
+	add( w2, "/w2/n124", D, n124 );
+	w2.GiveUp.emplace_back( at( n124, "/w2/n124" ), std::vector<efsw::FileInfoList>() );
+	add( w2, "/w2/n124/n111", D, n111 );
+	add( w2, "/w2/n124/n152", D, n152 );
+	add( w2, "/w2/n124/n152/n156", D, n156 );
+	add( w2, "/w2/n97/n151", M, n151 );
+	add( w2, "/w2/n97/n116", D, n176 );
+	w2.GiveUp.emplace_back( at( n176, "/w2/n97/n116" ), std::vector<efsw::FileInfoList>() );
+	add( w2, "/w2/n97/n116/n135", D, n135 );
+	add( w2, "/w2/n97/n116/n136", D, n136 );
+	add( w2, "/w2/n97/n116/n136/n107", D, n107 );
+	add( w2, "/w2/n97/n116/n136/n113", D, n113 );
+	add( w2, "/w2/n97/n116/n136/n166", D, n166 );
+	add( w2, "/w2/n97/n151/n125", D, n125 );
+	add( w3, "/w3/n98", M, n98 );
+	add( w3, "/w3/n98/n163", D, n163 );
+	add( w3, "/w3/n98/n83", D, n83 );
+	add( w3, "/w3/n98/n122", M, n122 );
+	add( w3, "/w3/n98/n122/n113", A, n113 );
+	add( w3, "/w3/n98/n122/n135", A, n135 );
+	add( w3, "/w3/n98/n122/n135/n180", A, n180 );
+	w3.Tree = { at( n113, "/w3/n98/n122/n113" ), at( n135, "/w3/n98/n122/n135" ),
+				at( n180, "/w3/n98/n122/n135/n180" ) };
+	for ( int pass = 0; pass < 3; pass++ )
+		runPass( batch, { &w1, &w2, &w3 } );
+	EXPECT_TRUE( replay.Errors.empty() );
+}
