@@ -52,6 +52,11 @@ class DirWatcherGeneric {
 
 	void removeDirectory( std::string dir );
 
+	/// A link of this tree to the directory the watcher of a removed link watches, without a
+	/// watcher of its own, takes the watcher over: the target stays watched through it.
+	/// @return Whether one did.
+	bool adoptLink( DirWatcherGeneric* link, const std::string& target );
+
 	/// @return Whether the directory had a watcher, now at its new name.
 	bool moveDirectory( std::string oldDir, std::string newDir );
 

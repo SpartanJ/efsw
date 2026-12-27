@@ -235,7 +235,67 @@ struct DirectoryListener : TestListener {
 	}
 };
 
+// Two links of the watch to one target: one of them is followed. With the one named first
+// removed, then the other, the target is reported until both are gone.
+void checkTwoLinksToOneTarget( const std::string& removedFirst, const std::string& removedLast,
+							   int* utest_result ) {
+	const std::string root = getTemporaryDirectory();
+	const std::string watched = root + "/watched";
+	const std::string outside = root + "/outside";
+	ASSERT_TRUE( createDirectory( root ) );
+	ASSERT_TRUE( createDirectory( watched ) );
+	ASSERT_TRUE( createDirectory( watched + "/a" ) );
+	ASSERT_TRUE( createDirectory( watched + "/b" ) );
+	ASSERT_TRUE( createDirectory( outside ) );
+	try {
+		std::filesystem::create_symlink( outside, watched + "/a/link" );
+		std::filesystem::create_symlink( outside, watched + "/b/link" );
+	} catch ( const std::filesystem::filesystem_error& error ) {
+		if ( !symlinkUnavailable( error ) )
+			throw;
+		removeDirectory( root );
+		UTEST_SKIP( "symbolic links are unavailable in this environment" );
+	}
+
+	TestListener listener;
+	efsw::FileWatcher fileWatcher( useGeneric, 100 );
+	fileWatcher.followSymlinks( true );
+	fileWatcher.allowOutOfScopeLinks( true );
+	ASSERT_TRUE( fileWatcher.addWatch( watched, &listener, true ) > 0 );
+	fileWatcher.watch();
+	EXPECT_TRUE( waitForPending( listener, watched ) );
+	EXPECT_TRUE( createFile( outside + "/before.txt", "x" ) );
+	if ( !listener.waitForActions( efsw::Actions::Add, "before.txt", 3000 ) ) {
+		fileWatcher.removeWatch( watched );
+		removeDirectory( root );
+		UTEST_SKIP( "the backend does not follow the links" );
+	}
+
+	ASSERT_EQ( 0, std::remove( ( watched + removedFirst ).c_str() ) );
+	EXPECT_TRUE( waitForPending( listener, watched ) );
+	EXPECT_TRUE( createFile( outside + "/kept.txt", "x" ) );
+	EXPECT_TRUE( listener.waitForActions( efsw::Actions::Add, "kept.txt", 3000 ) );
+
+	ASSERT_EQ( 0, std::remove( ( watched + removedLast ).c_str() ) );
+	EXPECT_TRUE( waitForPending( listener, watched ) );
+	listener.clearEvents();
+	EXPECT_TRUE( createFile( outside + "/gone.txt", "x" ) );
+	EXPECT_TRUE( waitForAllPending( listener, watched ) );
+	EXPECT_EQ( -1, listener.indexOf( efsw::Actions::Add, "gone.txt" ) );
+
+	fileWatcher.removeWatch( watched );
+	removeDirectory( root );
+}
+
 } // namespace
+
+UTEST( Symlink, RemovingTheFirstOfTwoLinksKeepsTheTargetWatched ) {
+	checkTwoLinksToOneTarget( "/a/link", "/b/link", utest_result );
+}
+
+UTEST( Symlink, RemovingTheSecondOfTwoLinksKeepsTheTargetWatched ) {
+	checkTwoLinksToOneTarget( "/b/link", "/a/link", utest_result );
+}
 
 // A followed link's directory renamed: the target is still reported at its own path, which did
 // not change.

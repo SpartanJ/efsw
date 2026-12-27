@@ -162,6 +162,17 @@ class FileWatcherInotify : public FileWatcherImpl {
 	/// mWatchesLock must be held.
 	WatcherInotify* followedLinkLocked( WatcherInotify* parent, const std::string& name );
 
+	/// The other links of a registration to a followed link's target, by the target's path:
+	/// the registration and the link's path. A target has one watch per registration, of the
+	/// link followed last, which replaced the watches of those. Checked when that link goes,
+	/// and dropped when they no longer resolve to it. Changed under mWatchesLock.
+	std::unordered_multimap<std::string, std::pair<WatchID, std::string>> mOtherLinks;
+
+	/// A followed link goes: its watch moves to another link of its registration to the same
+	/// target, if one is left, so that the target is still watched. mWatchesLock must be held.
+	/// @return Whether it moved; if not, the caller removes it.
+	bool handOverFollowedLinkLocked( WatcherInotify* link );
+
 	/// The watches with pending directories that renameWatchedDirectoriesLocked() relocated.
 	std::vector<WatcherInotify*> mRelocated;
 	/// Installs the coverage of the pending directories of the relocated watches that exist

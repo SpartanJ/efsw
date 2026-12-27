@@ -378,15 +378,51 @@ void DirWatcherGeneric::removeDirectory( std::string dir ) {
 	if ( dit != Directories.end() ) {
 		dw = dit->second;
 
+		/// Remove the directory from the map
+		Directories.erase( dit );
+
+		// A followed link gone: another link of the watch to its target may still be there.
+		if ( dw->FollowedLink ) {
+			std::string target( dw->DirSnap.DirectoryInfo.Filepath );
+			FileSystem::dirAddSlashAtEnd( target );
+			DirWatcherGeneric* root = this;
+			while ( NULL != root->Parent )
+				root = root->Parent;
+			if ( root->adoptLink( dw, target ) )
+				return;
+		}
+
 		/// Flag it as deleted so it fire the event for every file inside deleted
 		dw->Deleted = true;
 
 		/// Delete the DirWatcherGeneric
 		efSAFE_DELETE( dw );
-
-		/// Remove the directory from the map
-		Directories.erase( dit->first );
 	}
+}
+
+bool DirWatcherGeneric::adoptLink( DirWatcherGeneric* link, const std::string& target ) {
+	for ( const FileInfo& entry : DirSnap.Files ) {
+		if ( !entry.isDirectory() )
+			continue;
+		const std::string name( FileSystem::fileNameFromPath( entry.Filepath ) );
+		if ( Directories.count( name ) )
+			continue;
+		std::string curPath;
+		std::string resolved( FileSystem::getLinkRealPath( entry.Filepath, curPath ) );
+		if ( resolved.empty() )
+			continue;
+		FileSystem::dirAddSlashAtEnd( resolved );
+		if ( resolved != target || !Watch->WatcherImpl->linkAllowed( curPath, resolved ) )
+			continue;
+		link->Parent = this;
+		Directories[name] = link;
+		return true;
+	}
+	for ( auto& child : Directories ) {
+		if ( child.second != link && child.second->adoptLink( link, target ) )
+			return true;
+	}
+	return false;
 }
 
 bool DirWatcherGeneric::moveDirectory( std::string oldDir, std::string newDir ) {
