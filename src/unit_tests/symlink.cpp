@@ -341,3 +341,50 @@ UTEST( Symlink, FollowedLinkKeepsItsTargetPathWhenItsDirectoryIsRenamed ) {
 	fileWatcher.removeWatch( watched );
 	removeDirectory( root );
 }
+
+// A followed link renamed: the target is still reported at its own path.
+UTEST( Symlink, FollowedLinkKeepsItsTargetPathWhenItIsRenamed ) {
+	const std::string root = getTemporaryDirectory();
+	const std::string watched = root + "/watched";
+	const std::string outside = root + "/outside";
+	ASSERT_TRUE( createDirectory( root ) );
+	ASSERT_TRUE( createDirectory( watched ) );
+	ASSERT_TRUE( createDirectory( outside ) );
+	try {
+		std::filesystem::create_symlink( outside, watched + "/link" );
+	} catch ( const std::filesystem::filesystem_error& error ) {
+		if ( !symlinkUnavailable( error ) )
+			throw;
+		removeDirectory( root );
+		UTEST_SKIP( "symbolic links are unavailable in this environment" );
+	}
+
+	DirectoryListener listener;
+	efsw::FileWatcher fileWatcher( useGeneric, 100 );
+	fileWatcher.followSymlinks( true );
+	fileWatcher.allowOutOfScopeLinks( true );
+	ASSERT_TRUE( fileWatcher.addWatch( watched, &listener, true ) > 0 );
+	fileWatcher.watch();
+	EXPECT_TRUE( waitForPending( listener, watched ) );
+	EXPECT_TRUE( createFile( outside + "/before.txt", "x" ) );
+	if ( !listener.waitForActions( efsw::Actions::Add, "before.txt", 3000 ) ) {
+		fileWatcher.removeWatch( watched );
+		removeDirectory( root );
+		UTEST_SKIP( "the backend does not follow the link" );
+	}
+
+	EXPECT_TRUE( renameFile( watched + "/link", watched + "/renamed" ) );
+	// Twice: kqueue may report the marker before the rename, in the scan that follows the link
+	// again, which must finish before the target changes.
+	EXPECT_TRUE( waitForPending( listener, watched ) );
+	EXPECT_TRUE( waitForPending( listener, watched ) );
+	EXPECT_TRUE( createFile( outside + "/after.txt", "x" ) );
+	EXPECT_TRUE( listener.waitForActions( efsw::Actions::Add, "after.txt", 3000 ) );
+	const std::string before = listener.directoryOf( "before.txt" );
+	const std::string after = listener.directoryOf( "after.txt" );
+	EXPECT_STREQ( before.c_str(), after.c_str() );
+
+	fileWatcher.removeWatch( watched );
+	removeDirectory( root );
+}
+

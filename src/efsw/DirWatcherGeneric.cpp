@@ -446,7 +446,9 @@ bool DirWatcherGeneric::moveDirectory( std::string oldDir, std::string newDir ) 
 
 		Directories[newDir] = dw;
 
-		dw->resetDirectory( newDir );
+		// A followed link renamed: its watcher keeps the target's path.
+		if ( !dw->FollowedLink )
+			dw->resetDirectory( newDir );
 		return true;
 	}
 	return false;
