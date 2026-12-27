@@ -49,6 +49,10 @@ class FileWatcherInotify : public FileWatcherImpl {
 	/// The event queue overflowed and events were lost: tells every registration once.
 	void reportOverflow();
 
+	/// Lists a directory whose native watch was just installed, or relocated. Virtual so that
+	/// tests can move the directory between the two.
+	virtual FileInfoList listDirectory( const std::string& directory );
+
 	/// Logical watches by native inotify descriptor. A native descriptor watches one physical
 	/// directory, and normally has one owner. It has several owners when registrations overlap
 	/// after a topology change, for example when a directory holding an explicit registration
@@ -146,7 +150,8 @@ class FileWatcherInotify : public FileWatcherImpl {
 	/// The directories that had moved on when their arrival was handled, by their parent's watch:
 	/// a later event that relocates the parent, in this batch or another, brings them back.
 	/// Dropped when the parent reports them deleted or moved away, or when the parent's watch is
-	/// deleted. Only used by the event thread.
+	/// deleted. An empty name stands for the watch's own children, when its listing found it
+	/// gone. Only used by the event thread.
 	std::unordered_multimap<WatcherInotify*, std::string> mPendingCoverage;
 	/// The watches of followed symbolic links, by the link's name in their parent's directory:
 	/// they watch the target at its own path, which is not below the link's, so that a Delete
