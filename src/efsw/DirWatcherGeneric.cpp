@@ -41,6 +41,10 @@ DirWatcherGeneric::~DirWatcherGeneric() {
 	DirWatchMap::iterator it = Directories.begin();
 
 	for ( ; it != Directories.end(); ++it ) {
+		// A followed link gone with this directory keeps what its target still holds.
+		if ( Deleted && it->second->FollowedLink && keepLinkTarget( it->second ) )
+			continue;
+
 		if ( Deleted ) {
 			/// If the directory was deleted, mark the flag for file deletion
 			it->second->Deleted = true;
@@ -48,6 +52,25 @@ DirWatcherGeneric::~DirWatcherGeneric() {
 
 		efSAFE_DELETE( it->second );
 	}
+}
+
+bool DirWatcherGeneric::keepLinkTarget( DirWatcherGeneric* link ) {
+	std::string target( link->DirSnap.DirectoryInfo.Filepath );
+	FileSystem::dirAddSlashAtEnd( target );
+	// Another link of the watch to its target may still be there.
+	DirWatcherGeneric* root = this;
+	while ( NULL != root->Parent )
+		root = root->Parent;
+	if ( root->adoptLink( link, target ) )
+		return true;
+	// Only the link is gone while its target is still the directory it watched: what the target
+	// holds is still there, and is no longer watched.
+	FileInfo now( target );
+	if ( now.isDirectory() && now.sameInode( link->DirSnap.DirectoryInfo ) ) {
+		efSAFE_DELETE( link );
+		return true;
+	}
+	return false;
 }
 
 void DirWatcherGeneric::resetDirectory( std::string directory ) {
@@ -375,23 +398,8 @@ void DirWatcherGeneric::removeDirectory( std::string dir ) {
 		/// Remove the directory from the map
 		Directories.erase( dit );
 
-		// A followed link gone: another link of the watch to its target may still be there.
-		if ( dw->FollowedLink ) {
-			std::string target( dw->DirSnap.DirectoryInfo.Filepath );
-			FileSystem::dirAddSlashAtEnd( target );
-			DirWatcherGeneric* root = this;
-			while ( NULL != root->Parent )
-				root = root->Parent;
-			if ( root->adoptLink( dw, target ) )
-				return;
-			// Only the link is gone while its target is still the directory it watched: what
-			// the target holds is still there, and is no longer watched.
-			FileInfo now( target );
-			if ( now.isDirectory() && now.sameInode( dw->DirSnap.DirectoryInfo ) ) {
-				efSAFE_DELETE( dw );
-				return;
-			}
-		}
+		if ( dw->FollowedLink && keepLinkTarget( dw ) )
+			return;
 
 		/// Flag it as deleted so it fire the event for every file inside deleted
 		dw->Deleted = true;
