@@ -165,13 +165,14 @@ WatchID FileWatcherInotify::addWatch( const std::string& directory, FileWatchLis
 				// one goes.
 				auto followed = mFollowedLinks.find( owner );
 				if ( followed != mFollowedLinks.end() ) {
-					const std::string path( owner->Parent->Directory + followed->second );
 					bool known = false;
 					auto others = mOtherLinks.equal_range( owner->Directory );
 					for ( auto it = others.first; it != others.second && !known; ++it )
-						known = it->second.first == owner->ID && it->second.second == path;
+						known = it->second.first == owner->Parent &&
+								it->second.second == followed->second;
 					if ( !known )
-						mOtherLinks.emplace( owner->Directory, std::make_pair( owner->ID, path ) );
+						mOtherLinks.emplace( owner->Directory,
+											 std::make_pair( owner->Parent, followed->second ) );
 				}
 				removeWatchLocked( owner, true );
 			}
@@ -301,16 +302,6 @@ void FileWatcherInotify::removeWatchLocked( WatcherInotify* watch, bool skipInot
 			subtree.push_back( child );
 	}
 
-	// A registration removed: the other links of its followed ones are not needed.
-	if ( NULL == watch->Parent && !mOtherLinks.empty() ) {
-		for ( auto it = mOtherLinks.begin(); it != mOtherLinks.end(); ) {
-			if ( it->second.first == watch->ID )
-				it = mOtherLinks.erase( it );
-			else
-				++it;
-		}
-	}
-
 	unregisterWatchLocked( watch, skipInotifyRemove );
 	for ( size_t i = 1; i < subtree.size(); i++ )
 		unregisterWatchLocked( subtree[i], false );
@@ -319,30 +310,28 @@ void FileWatcherInotify::removeWatchLocked( WatcherInotify* watch, bool skipInot
 bool FileWatcherInotify::handOverFollowedLinkLocked( WatcherInotify* link ) {
 	auto others = mOtherLinks.equal_range( link->Directory );
 	for ( auto it = others.first; it != others.second; ) {
-		if ( it->second.first != link->ID ) {
+		if ( it->second.first->ID != link->ID ) {
 			++it;
 			continue;
 		}
-		const std::string path( it->second.second );
+		WatcherInotify* parent = it->second.first;
+		const std::string name( it->second.second );
 		it = mOtherLinks.erase( it );
 		std::string curPath;
-		std::string target( FileSystem::getLinkRealPath( path, curPath ) );
+		std::string target( FileSystem::getLinkRealPath( parent->Directory + name, curPath ) );
 		if ( target.empty() )
 			continue;
 		FileSystem::dirAddSlashAtEnd( target );
 		if ( target != link->Directory )
 			continue;
-		std::string directory( FileSystem::pathRemoveFileName( path ) );
-		FileSystem::dirAddSlashAtEnd( directory );
-		WatcherInotify* parent = findWatchLocked( directory, link->ID );
 		// Not a link inside the target, which goes with it.
 		bool inside = false;
 		for ( WatcherInotify* up = parent; NULL != up && !inside; up = up->Parent )
 			inside = up == link;
-		if ( NULL == parent || parent->Removed || inside )
+		if ( inside )
 			continue;
 		setParentLocked( link, parent );
-		mFollowedLinks[link] = FileSystem::fileNameFromPath( path );
+		mFollowedLinks[link] = name;
 		return true;
 	}
 	return false;
@@ -360,10 +349,32 @@ WatcherInotify* FileWatcherInotify::followedLinkLocked( WatcherInotify* parent,
 	return NULL;
 }
 
+void FileWatcherInotify::moveOtherLinkLocked( WatcherInotify* oldParent, const std::string& oldName,
+											  WatcherInotify* newParent,
+											  const std::string& newName ) {
+	for ( auto it = mOtherLinks.begin(); it != mOtherLinks.end(); ) {
+		if ( it->second.first != oldParent || it->second.second != oldName ) {
+			++it;
+		} else if ( NULL != newParent && newParent->ID == oldParent->ID ) {
+			it->second = std::make_pair( newParent, newName );
+			++it;
+		} else {
+			it = mOtherLinks.erase( it );
+		}
+	}
+}
+
 void FileWatcherInotify::unregisterWatchLocked( WatcherInotify* watch, bool skipInotifyRemove ) {
 	watch->Removed = true;
 	if ( !mFollowedLinks.empty() )
 		mFollowedLinks.erase( watch );
+	// The other links in its directory: their entries would point to a deleted watch.
+	for ( auto it = mOtherLinks.begin(); it != mOtherLinks.end(); ) {
+		if ( it->second.first == watch )
+			it = mOtherLinks.erase( it );
+		else
+			++it;
+	}
 	unindexWatchLocked( watch );
 	setParentLocked( watch, NULL );
 
@@ -836,6 +847,8 @@ void FileWatcherInotify::moveFollowedLink( WatcherInotify* watch, const std::str
 		Lock lock( mWatchesLock );
 		auto range = mWatchesRef.equal_range( oldDirectory );
 		for ( auto it = range.first; it != range.second; ++it ) {
+			if ( !mOtherLinks.empty() )
+				moveOtherLinkLocked( it->second, oldName, watch, filename );
 			WatcherInotify* link = followedLinkLocked( it->second, oldName );
 			if ( NULL == link )
 				continue;
@@ -1004,7 +1017,7 @@ void FileWatcherInotify::handleAction( Watcher* watch, const std::string& filena
 		} else {
 			notify( watch, filename, Actions::Moved, watch->OldFileName );
 			// A followed link renamed or moved: its watch follows it, by name.
-			if ( !( action & IN_ISDIR ) && !mFollowedLinks.empty() )
+			if ( !( action & IN_ISDIR ) && ( !mFollowedLinks.empty() || !mOtherLinks.empty() ) )
 				moveFollowedLink( static_cast<WatcherInotify*>( watch ), filename,
 								  watch->OldFileName );
 		}
@@ -1055,6 +1068,8 @@ void FileWatcherInotify::handleAction( Watcher* watch, const std::string& filena
 						  followedLinkLocked( static_cast<WatcherInotify*>( watch ), filename ) ) {
 				if ( !handOverFollowedLinkLocked( link ) )
 					removeWatchLocked( link );
+			} else if ( !mOtherLinks.empty() ) {
+				moveOtherLinkLocked( static_cast<WatcherInotify*>( watch ), filename, NULL, "" );
 			}
 		}
 	}
