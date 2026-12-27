@@ -72,6 +72,12 @@ static size_t directoryLength( const std::string& directory ) {
 																			  : directory.size();
 }
 
+/// Whether two paths are the same, with or without a final separator.
+static bool samePath( const std::string& a, const std::string& b ) {
+	const size_t length = directoryLength( a );
+	return length == directoryLength( b ) && 0 == a.compare( 0, length, b, 0, length );
+}
+
 /// @return The value of the directory among roots, by path without a final separator, that
 /// contains the path, not the path itself even when it ends with a separator; or none.
 template <typename Value>
@@ -2388,7 +2394,8 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 		ListsByPosition<size_t>& parents = mScratch.Skipped;
 		for ( size_t move : moves.Reconciled ) {
 			history->Events.forEach( move, [&]( size_t child ) {
-				if ( arrivedBefore.empty() || arrivedBefore[child] != move || !priorSources[child] ) {
+				if ( arrivedBefore.empty() || arrivedBefore[child] != move ||
+					 !priorSources[child] ) {
 					return;
 				}
 				if ( !hasDependencies ) {
@@ -2884,10 +2891,13 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 		for ( TreeChange& change : changes.Changes ) {
 			if ( Actions::Moved == change.ActionType )
 				continue;
+			// Only where the change reports it: the tree is compared as it was before the held
+			// events, and an entry the held events moved is still to be reported where it went.
 			auto replaced = superseded.find( change.Entry->identity() );
 			if ( replaced != superseded.end() &&
 				 ( Actions::Delete == change.ActionType ) ==
-					 ( Actions::Delete == mHeld[replaced->second].ActionType ) )
+					 ( Actions::Delete == mHeld[replaced->second].ActionType ) &&
+				 samePath( change.Entry->Filepath, mHeld[replaced->second].Info.Filepath ) )
 				change.Held = replaced->second;
 			if ( Actions::Delete != change.ActionType || leftTree.empty() )
 				continue;

@@ -2,6 +2,7 @@
 #include "utest.h"
 #include <efsw/FileWatcherGeneric.hpp>
 #include <efsw/WatcherGeneric.hpp>
+#include <set>
 
 using namespace efsw_test;
 
@@ -146,5 +147,92 @@ UTEST( GenericSnapshotRaces, FilePassesThroughAnotherWatchBeforeEnteringAnArrivi
 		EXPECT_EQ( 4u, listener.getEventCount() );
 		EXPECT_EQ( 3, listener.indexOf( efsw::Actions::Delete, "g" ) );
 	}
+	removeDirectory( root );
+}
+
+namespace {
+/// Replays the events on a set of paths, as a listener keeping a tree would.
+class GenericReplayListener : public efsw::FileWatchListener {
+  public:
+	std::set<std::string> Paths;
+
+	void handleFileAction( efsw::WatchID, const std::string& dir, const std::string& filename,
+						   efsw::Action action, const std::string& oldFilename ) override {
+		const std::string directory( !dir.empty() && dir.back() != '/' ? dir + "/" : dir );
+		const std::string path( directory + filename );
+		if ( efsw::Actions::Add == action ) {
+			Paths.insert( path );
+		} else if ( efsw::Actions::Delete == action ) {
+			erase( path );
+		} else if ( efsw::Actions::Moved == action ) {
+			const std::string from( !oldFilename.empty() && oldFilename[0] == '/'
+										? oldFilename
+										: directory + oldFilename );
+			std::vector<std::string> moved;
+			for ( const std::string& known : Paths )
+				if ( known == from || 0 == known.compare( 0, from.size() + 1, from + "/" ) )
+					moved.push_back( path + known.substr( from.size() ) );
+			erase( from );
+			Paths.insert( path );
+			Paths.insert( moved.begin(), moved.end() );
+		}
+	}
+
+  private:
+	void erase( const std::string& path ) {
+		for ( auto it = Paths.begin(); it != Paths.end(); )
+			if ( *it == path || 0 == it->compare( 0, path.size() + 1, path + "/" ) )
+				it = Paths.erase( it );
+			else
+				++it;
+	}
+};
+} // namespace
+
+// A directory arrives in a watch and moves inside it, its watch's events held to the next pass
+// by a Delete collected after another watch was scanned. Before that pass, an entry moves within
+// the arriving tree, and an entry of a directory scanned before the tree is deleted, which holds
+// the watch's later events again. The tree's changes report the entry where it was when the move
+// was held, so its move must still be reported on the next pass.
+UTEST( GenericSnapshotRaces, EntryMovedInsideAHeldArrivingTreeIsReportedWhereItWent ) {
+	const std::string root = getTemporaryDirectory() + "_generic_held_tree_move";
+	for ( const std::string& dir :
+		  { root, root + "/first", root + "/second", root + "/out", root + "/second/a",
+			root + "/second/a/tree", root + "/out/in", root + "/out/in/entry" } )
+		ASSERT_TRUE( createDirectory( dir ) );
+	ASSERT_TRUE( createFile( root + "/second/gone", "x" ) );
+	ASSERT_TRUE( createFile( root + "/second/a/doomed", "x" ) );
+	GenericReplayListener listener;
+	{
+		efsw::FileWatcher owner( true );
+		efsw::FileWatcherGeneric backend( &owner, 100 );
+		efsw::FileActionBatch batch;
+		efsw::WatcherGeneric first( 1, root + "/first", &listener, &backend, true, true );
+		efsw::WatcherGeneric second( 2, root + "/second", &listener, &backend, true, true );
+		for ( auto* watch : { &first, &second } )
+			watch->SharedActionBatch = &batch;
+		auto pass = [&] {
+			batch.beginPass();
+			for ( auto* watch : { &first, &second } ) {
+				watch->watch();
+				batch.scanned( watch );
+			}
+			batch.finishPass();
+		};
+		listener.Paths = { root + "/second/a", root + "/second/a/tree", root + "/second/a/doomed",
+						   root + "/second/gone" };
+		ASSERT_TRUE( renameFile( root + "/second/gone", root + "/out/gone" ) );
+		ASSERT_TRUE( renameFile( root + "/out/in", root + "/second/a/tree/in" ) );
+		ASSERT_TRUE( renameFile( root + "/second/a/tree", root + "/second/tree" ) );
+		pass();
+		ASSERT_TRUE( renameFile( root + "/second/tree/in/entry", root + "/second/tree/entry" ) );
+		ASSERT_EQ( 0, std::remove( ( root + "/second/a/doomed" ).c_str() ) );
+		for ( int i = 0; i < 4; i++ )
+			pass();
+	}
+	const std::set<std::string> expected = { root + "/second/a", root + "/second/tree",
+											 root + "/second/tree/in",
+											 root + "/second/tree/entry" };
+	EXPECT_TRUE( expected == listener.Paths );
 	removeDirectory( root );
 }
