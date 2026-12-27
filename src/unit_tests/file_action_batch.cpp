@@ -4231,7 +4231,7 @@ namespace {
 class ReplayListener : public efsw::FileWatchListener {
   public:
 	std::set<std::string> Paths;
-	/// The moves from a path the replay did not have.
+	/// The moves from a path the replay did not have, and the Adds of one it had.
 	std::vector<std::string> Errors;
 
 	/// Without a drive letter, which Windows adds to the scripted absolute paths.
@@ -4250,6 +4250,8 @@ class ReplayListener : public efsw::FileWatchListener {
 			directory += slash;
 		const std::string path( directory + filename );
 		if ( efsw::Actions::Add == action ) {
+			if ( Paths.count( path ) )
+				Errors.push_back( "Add of existing " + path );
 			Paths.insert( path );
 		} else if ( efsw::Actions::Delete == action ) {
 			erase( path );
@@ -4383,5 +4385,92 @@ UTEST( FileActionBatch, ArrivalIsNotAMoveFromWhereItWasRenamedLater ) {
 		runPass( batch, { &other, &watch } );
 	const std::set<std::string> expected = { "/w1/n163" };
 	EXPECT_TRUE( expected == replay.Paths );
+	EXPECT_TRUE( replay.Errors.empty() );
+}
+
+// A directory arrives in two watches at once, and leaves one of them: its identity has no single
+// move, so it is delivered as an Add with what it holds. The files moved into it pair, but their
+// moves wait for others that never resolve in the pass, and are split into their halves: the Adds
+// that its contents already reported are not reported again.
+UTEST( FileActionBatch, SplitMovesDoNotReportAgainWhatAnAddedDirectoryHeld ) {
+	START_BATCH_TEST();
+	auto dir = [&]( const char* name ) { return file.make( name, true ); };
+	auto f = [&]( const char* name ) { return file.make( name ); };
+	efsw::FileInfo n116 = dir( "n116" ), n135 = dir( "n135" ), n136 = dir( "n136" ), n97 = dir( "n97" ),
+				   n151 = dir( "n151" ), n124 = dir( "n124" ), n122 = dir( "n122" ), n98 = dir( "n98" ),
+				   n152 = dir( "n152" ), n156 = dir( "n156" );
+	efsw::FileInfo n107 = f( "n107" ), n113 = f( "n113" ), n166 = f( "n166" ), n125 = f( "n125" ),
+				   n163 = f( "n163" ), n119 = f( "n119" ), n118 = f( "n118" ), n185 = f( "n185" );
+	ReplayListener replay;
+	RescannedWatch w1( 1, batch, &replay );
+	RescannedWatch w2( 2, batch, &replay );
+	FakeWatch w3( 3, batch, &replay );
+	replay.Paths = { "/w1/n106", "/w1/n106/n122", "/w1/n106/n122/n119", "/w2/n124", "/w2/n124/n152",
+					 "/w2/n124/n152/n156", "/w2/n97", "/w2/n97/n116", "/w2/n97/n116/n135",
+					 "/w2/n97/n116/n136", "/w2/n97/n116/n136/n107", "/w2/n97/n116/n136/n113",
+					 "/w2/n97/n116/n136/n166", "/w2/n97/n151", "/w2/n97/n151/n125", "/w3/n98",
+					 "/w3/n98/n118", "/w3/n98/n163" };
+	auto add = [&]( FakeWatch& w, const char* path, efsw::Action action, const efsw::FileInfo& info ) {
+		std::string p( path );
+		const size_t slash = p.rfind( '/' );
+		w.report( p.substr( 0, slash + 1 ), p.substr( slash + 1 ), action, at( info, p ) );
+	};
+	const efsw::Action A = efsw::Actions::Add, D = efsw::Actions::Delete, M = efsw::Actions::Modified;
+	add( w1, "/w1/n106/n116", A, n116 );
+	add( w1, "/w1/n106/n116/n135", A, n135 );
+	add( w1, "/w1/n106/n116/n136", A, n136 );
+	w1.Tree = { at( n135, "/w1/n106/n116/n135" ), at( n136, "/w1/n106/n116/n136" ) };
+	{
+		FakeWatch scratch( 9, batch, NULL );
+		add( scratch, "/w1/n178", A, n125 );
+		add( scratch, "/w1/n106", M, n122 );
+		add( scratch, "/w1/n106/n116", D, n116 );
+		add( scratch, "/w1/n106/n116/n135", D, n135 );
+		add( scratch, "/w1/n106/n116/n136", D, n136 );
+		add( scratch, "/w1/n106/n122", D, n122 );
+		add( scratch, "/w1/n106/n122/n119", D, n119 );
+		w1.RescanNext = scratch.Next;
+	}
+	add( w2, "/w2/n124", M, n124 );
+	add( w2, "/w2/n97", D, n97 );
+	w2.GiveUp.emplace_back( at( n97, "/w2/n97" ), std::vector<efsw::FileInfoList>() );
+	add( w2, "/w2/n97/n116", D, n116 );
+	add( w2, "/w2/n97/n151", D, n151 );
+	add( w2, "/w2/n97/n116/n135", D, n135 );
+	add( w2, "/w2/n97/n116/n136", D, n136 );
+	add( w2, "/w2/n97/n116/n136/n107", D, n107 );
+	add( w2, "/w2/n97/n116/n136/n113", D, n113 );
+	add( w2, "/w2/n97/n116/n136/n166", D, n166 );
+	add( w2, "/w2/n97/n151/n125", D, n125 );
+	add( w2, "/w2/n124/n181", A, n116 );
+	add( w2, "/w2/n124/n181/n135", A, n135 );
+	add( w2, "/w2/n124/n181/n135/n176", A, n122 );
+	add( w2, "/w2/n124/n181/n135/n176/n119", A, n119 );
+	add( w2, "/w2/n124/n181/n136", A, n136 );
+	add( w2, "/w2/n124/n181/n136/n107", A, n107 );
+	add( w2, "/w2/n124/n181/n136/n113", A, n113 );
+	add( w2, "/w2/n124/n181/n136/n163", A, n163 );
+	add( w2, "/w2/n124/n181/n136/n166", A, n166 );
+	w2.Tree = { at( n152, "/w2/n124/n152" ), at( n156, "/w2/n124/n152/n156" ),
+				at( n135, "/w2/n124/n181/n135" ), at( n122, "/w2/n124/n181/n135/n176" ),
+				at( n119, "/w2/n124/n181/n135/n176/n119" ), at( n136, "/w2/n124/n181/n136" ),
+				at( n107, "/w2/n124/n181/n136/n107" ), at( n113, "/w2/n124/n181/n136/n113" ),
+				at( n163, "/w2/n124/n181/n136/n163" ), at( n166, "/w2/n124/n181/n136/n166" ) };
+	{
+		FakeWatch scratch( 9, batch, NULL );
+		add( scratch, "/w2/n185", A, n185 );
+		add( scratch, "/w2/n124/n152", D, n152 );
+		add( scratch, "/w2/n124/n152/n156", D, n156 );
+		w2.RescanNext = scratch.Next;
+		w2.RescanTree = w2.Tree;
+	}
+	add( w3, "/w3/n98", M, n98 );
+	add( w3, "/w3/n98/n118", M, n118 );
+	add( w3, "/w3/n98/n163", D, n163 );
+	add( w3, "/w3/n98/n97", A, n97 );
+	add( w3, "/w3/n98/n97/n151", A, n151 );
+	w3.Tree = { at( n151, "/w3/n98/n97/n151" ) };
+	for ( int pass = 0; pass < 3; pass++ )
+		runPass( batch, { &w1, &w2, &w3 } );
 	EXPECT_TRUE( replay.Errors.empty() );
 }

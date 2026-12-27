@@ -3380,6 +3380,14 @@ void FileActionBatch::deliver( FileWatchListener* listener, const Moves* moves )
 				   : Moves::None;
 	};
 
+	// A half of a move delivered on its own: not an Add inside a directory delivered with what it
+	// holds, which reported it already.
+	auto deliverHalf = [&]( size_t i ) {
+		if ( Actions::Add == mEvents[i].ActionType && inside( addedTrees, mEvents[i].Info.Filepath ) )
+			return;
+		deliverEvent( listener, i );
+	};
+
 	auto process = [&]( size_t i ) {
 		const size_t move = moves->MoveOf[i];
 		if ( Moves::None == move ) {
@@ -3387,7 +3395,7 @@ void FileActionBatch::deliver( FileWatchListener* listener, const Moves* moves )
 			state[i] = MoveState::Delivered;
 		} else if ( move != i ) {
 			if ( MoveState::Broken == state[move] && !converted[move] )
-				deliverEvent( listener, i );
+				deliverHalf( i );
 		} else if ( mEvents[i].Canceled || mEvents[i].Superseded ) {
 			// A move whose Add a moved tree's changes already reported: what remains of it is
 			// its source's Delete. A source of the same registration before it did not wait for
@@ -3590,14 +3598,14 @@ void FileActionBatch::deliver( FileWatchListener* listener, const Moves* moves )
 			// source leaving again.
 			if ( move != i ) {
 				if ( !converted[move] ) {
-					deliverEvent( listener, i );
+					deliverHalf( i );
 					state[move] = MoveState::Broken;
 				}
 				continue;
 			}
 			state[i] = MoveState::Broken;
-			deliverEvent( listener, i );
-			skipped.forEach( i, [&]( size_t j ) { deliverEvent( listener, j ); } );
+			deliverHalf( i );
+			skipped.forEach( i, [&]( size_t j ) { deliverHalf( j ); } );
 		}
 	}
 	if ( mScratch.PriorSource )
