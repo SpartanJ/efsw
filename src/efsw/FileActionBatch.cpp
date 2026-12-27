@@ -72,10 +72,21 @@ static size_t directoryLength( const std::string& directory ) {
 																			  : directory.size();
 }
 
-/// Whether two paths are the same, with or without a final separator.
+/// Whether two paths are the same, with or without a final separator. On Windows either
+/// separator is one: a registration's own path, as given, can have the other.
 static bool samePath( const std::string& a, const std::string& b ) {
 	const size_t length = directoryLength( a );
-	return length == directoryLength( b ) && 0 == a.compare( 0, length, b, 0, length );
+	if ( length != directoryLength( b ) )
+		return false;
+#if EFSW_OS == EFSW_OS_WIN
+	for ( size_t i = 0; i < length; i++ )
+		if ( a[i] != b[i] &&
+			 !( ( a[i] == '/' || a[i] == '\\' ) && ( b[i] == '/' || b[i] == '\\' ) ) )
+			return false;
+	return true;
+#else
+	return 0 == a.compare( 0, length, b, 0, length );
+#endif
 }
 
 /// @return The value of the directory among roots, by path without a final separator, that
