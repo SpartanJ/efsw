@@ -444,13 +444,16 @@ int main( int argc, char** argv ) {
 		registrationOf[id] = i;
 	}
 	fileWatcher.watch();
-	// The waits of a polling backend: the generic one, or kqueue, the native backend of the
-	// BSDs, which scans every --ms too. Not the random draws, which a seed reproduces.
-#if defined( __FreeBSD__ ) || defined( __NetBSD__ ) || defined( __OpenBSD__ ) || \
-	defined( __DragonFly__ )
-	const bool polling = true;
-#else
+	// Whether the backend polls: the generic one, or kqueue, which scans every --ms too. The
+	// native backend, as efsw's base.hpp selects it: inotify on Linux, Windows' own, FSEvents on
+	// macOS unless built with EFSW_FSEVENTS_NOT_SUPPORTED, kqueue on the BSDs and that macOS,
+	// and the generic one everywhere else. It sets the waits, not the random draws, which a
+	// seed reproduces, and which moves the replay accepts.
+#if defined( _WIN32 ) || ( defined( __linux__ ) && !defined( EFSW_KQUEUE ) ) || \
+	( defined( __APPLE__ ) && !defined( EFSW_FSEVENTS_NOT_SUPPORTED ) )
 	const bool polling = generic;
+#else
+	const bool polling = true;
 #endif
 	std::this_thread::sleep_for( std::chrono::milliseconds( polling ? 3 * ms : 100 ) );
 
