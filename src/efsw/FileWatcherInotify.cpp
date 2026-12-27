@@ -205,7 +205,11 @@ WatchID FileWatcherInotify::addWatch( const std::string& directory, FileWatchLis
 	}
 
 	if ( pWatch->Recursive ) {
-		FileInfoList files = FileSystem::filesInfoFromPath( pWatch->Directory );
+		FileInfoList files = listDirectory( pWatch->Directory );
+		// Renamed on since its native watch was installed, which followed it, the listing
+		// found nothing: its children are listed again once the rename relocates it.
+		if ( fromInternalEvent && parent != NULL && !FileSystem::isDirectory( pWatch->Directory ) )
+			mPendingCoverage.emplace( pWatch, "" );
 
 		if ( fromInternalEvent && parent != NULL && syntheticEvents ) {
 			for ( const auto& file : files ) {
@@ -780,6 +784,10 @@ void FileWatcherInotify::run() {
 	delete[] buff;
 }
 
+FileInfoList FileWatcherInotify::listDirectory( const std::string& directory ) {
+	return FileSystem::filesInfoFromPath( directory );
+}
+
 void FileWatcherInotify::coverRelocated() {
 	if ( mRelocated.empty() )
 		return;
@@ -795,7 +803,14 @@ void FileWatcherInotify::coverRelocated() {
 				++it;
 				continue;
 			}
-			paths.push_back( std::move( path ) );
+			if ( it->second.empty() ) {
+				// Its own listing found it gone: its subdirectories, at its new path.
+				for ( const FileInfo& child : listDirectory( path ) )
+					if ( child.isDirectory() && child.isReadable() )
+						paths.push_back( child.Filepath );
+			} else {
+				paths.push_back( std::move( path ) );
+			}
 			it = mPendingCoverage.erase( it );
 		}
 		// Discovery can defer children of its own and rehash mPendingCoverage. No iterator
