@@ -384,6 +384,13 @@ void DirWatcherGeneric::removeDirectory( std::string dir ) {
 				root = root->Parent;
 			if ( root->adoptLink( dw, target ) )
 				return;
+			// Only the link is gone while its target is still the directory it watched: what
+			// the target holds is still there, and is no longer watched.
+			FileInfo now( target );
+			if ( now.isDirectory() && now.sameInode( dw->DirSnap.DirectoryInfo ) ) {
+				efSAFE_DELETE( dw );
+				return;
+			}
 		}
 
 		/// Flag it as deleted so it fire the event for every file inside deleted

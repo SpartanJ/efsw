@@ -483,3 +483,69 @@ UTEST( Symlink, FollowedLinkDirectoryChangeIsReportedUnderTheLinkName ) {
 	fileWatcher.removeWatch( watched );
 	removeDirectory( root );
 }
+
+namespace {
+
+// A followed link to a directory with a file and a subdirectory holding another, outside the
+// watch. Its target is removed first or not, then the link: its entries are reported deleted
+// only when they are gone.
+void checkRemovedLink( bool targetRemoved, int* utest_result ) {
+	const std::string root = getTemporaryDirectory();
+	const std::string watched = root + "/watched";
+	const std::string outside = root + "/outside";
+	ASSERT_TRUE( createDirectory( root ) );
+	ASSERT_TRUE( createDirectory( watched ) );
+	ASSERT_TRUE( createDirectory( outside ) );
+	ASSERT_TRUE( createDirectory( outside + "/sub" ) );
+	ASSERT_TRUE( createFile( outside + "/still.txt", "x" ) );
+	ASSERT_TRUE( createFile( outside + "/sub/deep.txt", "x" ) );
+	try {
+		std::filesystem::create_symlink( outside, watched + "/link" );
+	} catch ( const std::filesystem::filesystem_error& error ) {
+		if ( !symlinkUnavailable( error ) )
+			throw;
+		removeDirectory( root );
+		UTEST_SKIP( "symbolic links are unavailable in this environment" );
+	}
+
+	TestListener listener;
+	efsw::FileWatcher fileWatcher( useGeneric, 100 );
+	fileWatcher.followSymlinks( true );
+	fileWatcher.allowOutOfScopeLinks( true );
+	ASSERT_TRUE( fileWatcher.addWatch( watched, &listener, true ) > 0 );
+	fileWatcher.watch();
+	EXPECT_TRUE( waitForPending( listener, watched ) );
+	EXPECT_TRUE( createFile( outside + "/sub/before.txt", "x" ) );
+	if ( !listener.waitForActions( efsw::Actions::Add, "before.txt", 3000 ) ) {
+		fileWatcher.removeWatch( watched );
+		removeDirectory( root );
+		UTEST_SKIP( "the backend does not follow the link" );
+	}
+	listener.clearEvents();
+
+	if ( targetRemoved )
+		removeDirectory( outside );
+	ASSERT_EQ( 0, std::remove( ( watched + "/link" ).c_str() ) );
+	EXPECT_TRUE( listener.waitForActions( efsw::Actions::Delete, "link", 3000 ) );
+	EXPECT_TRUE( waitForAllPending( listener, watched ) );
+	const bool reported = listener.indexOf( efsw::Actions::Delete, "still.txt" ) != -1;
+	EXPECT_EQ( targetRemoved, reported );
+	if ( !targetRemoved ) {
+		EXPECT_EQ( -1, listener.indexOf( efsw::Actions::Delete, "sub" ) );
+		EXPECT_EQ( -1, listener.indexOf( efsw::Actions::Delete, "deep.txt" ) );
+		EXPECT_EQ( -1, listener.indexOf( efsw::Actions::Delete, "before.txt" ) );
+	}
+
+	fileWatcher.removeWatch( watched );
+	removeDirectory( root );
+}
+
+} // namespace
+
+UTEST( Symlink, RemovingAFollowedLinkDoesNotReportItsIntactTargetDeleted ) {
+	checkRemovedLink( false, utest_result );
+}
+
+UTEST( Symlink, RemovingAFollowedLinkAfterItsTargetReportsTheTargetsEntriesDeleted ) {
+	checkRemovedLink( true, utest_result );
+}
