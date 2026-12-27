@@ -487,20 +487,23 @@ UTEST( Symlink, FollowedLinkDirectoryChangeIsReportedUnderTheLinkName ) {
 namespace {
 
 // A followed link to a directory with a file and a subdirectory holding another, outside the
-// watch. Its target is removed first or not, then the link: its entries are reported deleted
-// only when they are gone.
-void checkRemovedLink( bool targetRemoved, int* utest_result ) {
+// watch. Its target is removed first or not, then the link, or the directory holding it: the
+// target's entries are reported deleted only when they are gone.
+void checkRemovedLink( bool targetRemoved, bool withParent, int* utest_result ) {
 	const std::string root = getTemporaryDirectory();
 	const std::string watched = root + "/watched";
 	const std::string outside = root + "/outside";
+	const std::string holder = withParent ? watched + "/parent" : watched;
 	ASSERT_TRUE( createDirectory( root ) );
 	ASSERT_TRUE( createDirectory( watched ) );
+	if ( withParent )
+		ASSERT_TRUE( createDirectory( holder ) );
 	ASSERT_TRUE( createDirectory( outside ) );
 	ASSERT_TRUE( createDirectory( outside + "/sub" ) );
 	ASSERT_TRUE( createFile( outside + "/still.txt", "x" ) );
 	ASSERT_TRUE( createFile( outside + "/sub/deep.txt", "x" ) );
 	try {
-		std::filesystem::create_symlink( outside, watched + "/link" );
+		std::filesystem::create_symlink( outside, holder + "/link" );
 	} catch ( const std::filesystem::filesystem_error& error ) {
 		if ( !symlinkUnavailable( error ) )
 			throw;
@@ -525,8 +528,14 @@ void checkRemovedLink( bool targetRemoved, int* utest_result ) {
 
 	if ( targetRemoved )
 		removeDirectory( outside );
-	ASSERT_EQ( 0, std::remove( ( watched + "/link" ).c_str() ) );
-	EXPECT_TRUE( listener.waitForActions( efsw::Actions::Delete, "link", 3000 ) );
+	if ( withParent ) {
+		// Removes the link, not its target.
+		removeDirectory( holder );
+		EXPECT_TRUE( listener.waitForActions( efsw::Actions::Delete, "parent", 3000 ) );
+	} else {
+		ASSERT_EQ( 0, std::remove( ( watched + "/link" ).c_str() ) );
+		EXPECT_TRUE( listener.waitForActions( efsw::Actions::Delete, "link", 3000 ) );
+	}
 	EXPECT_TRUE( waitForAllPending( listener, watched ) );
 	const bool reported = listener.indexOf( efsw::Actions::Delete, "still.txt" ) != -1;
 	EXPECT_EQ( targetRemoved, reported );
@@ -543,9 +552,17 @@ void checkRemovedLink( bool targetRemoved, int* utest_result ) {
 } // namespace
 
 UTEST( Symlink, RemovingAFollowedLinkDoesNotReportItsIntactTargetDeleted ) {
-	checkRemovedLink( false, utest_result );
+	checkRemovedLink( false, false, utest_result );
 }
 
 UTEST( Symlink, RemovingAFollowedLinkAfterItsTargetReportsTheTargetsEntriesDeleted ) {
-	checkRemovedLink( true, utest_result );
+	checkRemovedLink( true, false, utest_result );
+}
+
+UTEST( Symlink, RemovingTheDirectoryOfAFollowedLinkDoesNotReportItsIntactTargetDeleted ) {
+	checkRemovedLink( false, true, utest_result );
+}
+
+UTEST( Symlink, RemovingTheDirectoryOfAFollowedLinkAfterItsTargetReportsItsEntriesDeleted ) {
+	checkRemovedLink( true, true, utest_result );
 }

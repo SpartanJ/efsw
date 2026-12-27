@@ -76,6 +76,10 @@ class DirWatcherGeneric {
 	/// @return Whether one did.
 	bool adoptLink( DirWatcherGeneric* link, const std::string& target );
 
+	/// A followed link gone, taken by another link to its target or deleted when its target is
+	/// intact. False when its target is gone too, with the link's watcher left to the caller.
+	bool keepLinkTarget( DirWatcherGeneric* link );
+
 	/// @return Whether the directory had a watcher, now at its new name.
 	bool moveDirectory( std::string oldDir, std::string newDir );
 
