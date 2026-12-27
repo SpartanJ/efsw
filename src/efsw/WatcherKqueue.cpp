@@ -354,6 +354,10 @@ void WatcherKqueue::rescan() {
 		}
 
 		DiffIterator( FilesModified ) {
+			// Replaced at its name by another file, the descriptor follows the new one: the old
+			// one's events, as its Delete where it went, are not the name's.
+			if ( !refreshFile( *it ) )
+				mFilesNeedReopen = true;
 			handleAction( ( *it ).Filepath, Actions::Modified, "", *it );
 		}
 

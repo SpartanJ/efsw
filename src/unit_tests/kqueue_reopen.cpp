@@ -105,4 +105,35 @@ UTEST( KqueueReopen, ReplacementFilesAtTheSameNamesKeepReportingWrites ) {
 	removeDirectory( root );
 }
 
+// A file moved away and replaced at its name by another, both before the scan: the descriptor
+// must follow the new file. Otherwise, once the old file is deleted where it went, its
+// descriptor reports the name deleted, though the new file is there.
+UTEST( KqueueReopen, FileReplacedAtItsNameIsNotReportedDeletedWithTheOldOne ) {
+	const std::string root = getTemporaryDirectory() + "_kq_replaced_file";
+	const std::string watched = root + "/watched";
+	ASSERT_TRUE( createDirectory( root ) );
+	ASSERT_TRUE( createDirectory( watched ) );
+	ASSERT_TRUE( createFile( watched + "/g", "old" ) );
+	ASSERT_TRUE( createFile( root + "/other", "new file" ) );
+	TestListener listener;
+	{
+		efsw::FileWatcher owner;
+		efsw::FileWatcherKqueue backend( &owner, 100 );
+		ReopeningWatch watch( 1, watched, &listener, true, &backend );
+		watch.addAll();
+		ASSERT_TRUE( watch.initOK() );
+		ASSERT_TRUE( renameFile( watched + "/g", root + "/moved" ) );
+		ASSERT_TRUE( renameFile( root + "/other", watched + "/g" ) );
+		watch.watch();
+		listener.clearEvents();
+		ASSERT_EQ( 0, std::remove( ( root + "/moved" ).c_str() ) );
+		watch.watch();
+		EXPECT_EQ( -1, listener.indexOf( efsw::Actions::Delete, "g" ) );
+		ASSERT_TRUE( writeFile( watched + "/g", " written after" ) );
+		watch.watch();
+		EXPECT_NE( -1, listener.indexOf( efsw::Actions::Modified, "g" ) );
+	}
+	removeDirectory( root );
+}
+
 #endif
