@@ -4342,6 +4342,57 @@ UTEST( FileActionBatch, ArrivingTreeDeleteWaitsForChangesInsideIt ) {
 	EXPECT_EQ( 4, destination.Scans );
 }
 
+// A directory renamed inside a watch loses an entry before the watch scans it there, then a
+// rescan during the pass finds an enclosing directory renamed too. The rename's comparison
+// still finds its tree, where the rescan moved it, and reports the entry deleted.
+UTEST( FileActionBatch, RenamedTreeRelocatedByARescanStillReportsItsDeletes ) {
+	START_BATCH_TEST();
+	efsw::FileInfo d = file.make( "d", true );
+	efsw::FileInfo n6 = file.make( "d/n6", true );
+	efsw::FileInfo renamed = file.make( "d/n6/n21", true );
+	efsw::FileInfo gone = file.make( "d/n6/n21/n18", true );
+	ReplayListener replay;
+	RescannedWatch w1( 1, batch, &replay );
+	FakeWatch w2( 2, batch, &replay );
+	replay.Paths = { "/w1/d", "/w1/d/n6", "/w1/d/n6/n17", "/w1/d/n6/n17/n18" };
+	auto add = [&]( FakeWatch& w, const char* path, efsw::Action action, const efsw::FileInfo& info,
+					const std::string& old = "" ) {
+		std::string p( path );
+		const size_t slash = p.rfind( '/' );
+		w.report( p.substr( 0, slash + 1 ), p.substr( slash + 1 ), action, at( info, p ) );
+		w.Next.back().Old = old;
+	};
+	const efsw::Action A = efsw::Actions::Add, D = efsw::Actions::Delete,
+					   M = efsw::Actions::Modified;
+	add( w1, "/w1/d/n6", M, n6 );
+	add( w1, "/w1/d/n6/n21", A, renamed );
+	add( w1, "/w1/d/n6/n17", D, renamed );
+	add( w1, "/w1/d/n6/n17/n18", D, gone );
+	// The generic backend's evidence: its Deletes, of what the directory's watcher listed.
+	w1.GiveUp.emplace_back( at( renamed, "/w1/d/n6/n17" ), std::vector<efsw::FileInfoList>() );
+	w1.Tree = { at( n6, "/w1/d/n6" ), at( renamed, "/w1/d/n6/n21" ) };
+	// The file w2 reports added is in w1's snapshot: w1 is scanned again, and finds d renamed.
+	w1.Snapshot = { file.Identity };
+	add( w2, "/w2/file.txt", A, file.Info );
+	{
+		FakeWatch scratch( 9, batch, NULL );
+		add( scratch, "/w1/n24", efsw::Actions::Moved, d, "d" );
+		w1.RescanNext = scratch.Next;
+	}
+	w1.RescanTree = { at( n6, "/w1/n24/n6" ), at( renamed, "/w1/n24/n6/n21" ) };
+	// Nothing is watched at the old paths since.
+	w1.MissingTrees = { slashes( "/w1/d" ), slashes( "/w1/d/" ), slashes( "/w1/d/n6/n21" ),
+						slashes( "/w1/d/n6/n21/" ) };
+	for ( int pass = 0; pass < 3; pass++ )
+		runPass( batch, { &w1, &w2 } );
+	// The rescan that found d renamed ran.
+	EXPECT_EQ( 4, w1.Scans );
+	EXPECT_TRUE( replay.Errors.empty() );
+	const std::set<std::string> expected = { "/w1/n24", "/w1/n24/n6", "/w1/n24/n6/n21",
+											 "/w2/file.txt" };
+	EXPECT_TRUE( expected == replay.Paths );
+}
+
 // A Delete held to the next pass, whose directory the watch then finds renamed with the entry
 // back in it under another name: the move, delivered after the rename, names its source where
 // the rename put it.

@@ -626,7 +626,7 @@ bool FileActionBatch::holdMoveSources( const Moves& moves ) {
 	kept.clear();
 	kept.reserve( mEvents.size() );
 	// The released events kept stay first: count them, positions below change.
-	size_t keptReleased = 0;
+	size_t keptReleased = 0, keptScanned = 0;
 	for ( size_t i = 0; i < mEvents.size(); i++ ) {
 		size_t move = moves.MoveOf[i];
 		if ( inHeldRange( move == Moves::None ? i : move ) &&
@@ -636,10 +636,13 @@ bool FileActionBatch::holdMoveSources( const Moves& moves ) {
 		else {
 			if ( i < mPassReleased )
 				keptReleased++;
+			if ( i < mPassScanned )
+				keptScanned++;
 			kept.push_back( std::move( mEvents[i] ) );
 		}
 	}
 	mPassReleased = keptReleased;
+	mPassScanned = keptScanned;
 	mEvents.swap( kept );
 	kept.clear();
 	return true;
@@ -648,10 +651,13 @@ bool FileActionBatch::holdMoveSources( const Moves& moves ) {
 bool FileActionBatch::relocatedDestination( size_t move, std::string& directory ) {
 	std::vector<size_t>& steps = mScratch.HeldRenames;
 	steps.clear();
-	if ( move >= mPassReleased )
+	// An arrival of this pass was where its scan found it, unless a rescan during the pass found
+	// it renamed since: then that rename, collected after the pass's scans, moved it on.
+	const bool arrivedNow = move >= mPassReleased;
+	if ( arrivedNow && mEvents.size() <= std::max( move + 1, mPassScanned ) )
 		return false;
 	// Reuse the delivery index. Rescans only append events; holding changes their positions
-	// and resets it. Arrivals not released from a previous pass need no index or path copies.
+	// and resets it.
 	auto& renames = mScratch.RenamesTo;
 	const size_t count = mEvents.size() + mHeld.size();
 	for ( size_t i = mScratch.IndexedRenameEvents; i < count; ++i ) {
@@ -674,7 +680,7 @@ bool FileActionBatch::relocatedDestination( size_t move, std::string& directory 
 	bool changed = false;
 	// A rename held with the arrival still follows it: both paths can already be stale when
 	// they are released. Ignore only renames preceding this arrival, not all released ones.
-	for ( size_t after = move + 1;; ) {
+	for ( size_t after = arrivedNow ? std::max( move + 1, mPassScanned ) : move + 1;; ) {
 		size_t next = Moves::None, length = 0;
 		for ( size_t end = path.size(); end != std::string::npos && end > 0;
 			  end = path.rfind( FileSystem::getOSSlash(), end - 1 ) ) {
@@ -685,6 +691,9 @@ bool FileActionBatch::relocatedDestination( size_t move, std::string& directory 
 					  std::lower_bound( found->second.begin(), found->second.end(), after );
 				  position != found->second.end(); ++position ) {
 				const size_t i = *position;
+				// Held from an earlier pass: before this pass's arrival.
+				if ( arrivedNow && i >= mEvents.size() )
+					break;
 				const Event& event = i < mEvents.size() ? mEvents[i] : mHeld[i - mEvents.size()];
 				if ( event.Owner != arrival.Owner ||
 					 ( end == path.size() && !event.Info.sameInode( arrival.Info ) ) )
@@ -1016,6 +1025,7 @@ bool FileActionBatch::movedTreeLostEntries(
 }
 
 void FileActionBatch::finishPass() {
+	mPassScanned = mEvents.size();
 	mScratch.RenamedAtHold.clear();
 	mScratch.RenamesTo.clear();
 	mScratch.IndexedRenameEvents = 0;

@@ -350,6 +350,8 @@ class FileActionBatch {
 	/// The events of the pass before this position were held by the previous one. Unlike
 	/// mReleased, kept until the next pass.
 	size_t mPassReleased{ 0 };
+	/// The events the pass's scans collected, before the rescans during finishPass().
+	size_t mPassScanned{ 0 };
 
 	/// Containers reused from one pass to the next, cleared before each use, so that a pass only
 	/// allocates when it holds more than the ones before. They keep the memory of the largest
@@ -515,7 +517,8 @@ class FileActionBatch {
 	/// @return Whether the destination's watch reported the directory leaving.
 	bool departedTree( size_t move, std::vector<const FileInfo*>* entries );
 
-	/// Follows native directory renames since a held arrival, including its ancestors.
+	/// Follows native directory renames since an arrival, held or of this pass, including its
+	/// ancestors.
 	/// Uses the delivery rename index before delivery starts; false leaves directory untouched.
 	bool relocatedDestination( size_t move, std::string& directory );
 
