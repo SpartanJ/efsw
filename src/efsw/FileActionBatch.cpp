@@ -3141,6 +3141,29 @@ void FileActionBatch::deliver( FileWatchListener* listener, const Moves* moves )
 	}
 	auto knownSource = [&]( const Event& source ) {
 		std::string path( source.Info.Filepath );
+		// Released from a previous pass, the source has the names of then: the renames of its
+		// registration delivered since, later than it, renamed a directory holding it.
+		if ( source.Released ) {
+			const size_t at = static_cast<size_t>( &source - mEvents.data() );
+			for ( size_t r : renames ) {
+				const Event& rename = mEvents[r];
+				if ( r <= at || !renamed[r] || rename.OldFilename.empty() ||
+					 ( rename.Owner || source.Owner ? rename.Owner != source.Owner
+													: rename.Watch != source.Watch ) )
+					continue;
+				std::string from( rename.OldFilename[0] == FileSystem::getOSSlash()
+									  ? rename.OldFilename
+									  : FileSystem::pathRemoveFileName( rename.Info.Filepath ) +
+											rename.OldFilename );
+				from.resize( directoryLength( from ) );
+				if ( path.size() > from.size() && 0 == path.compare( 0, from.size(), from ) &&
+					 path[from.size()] == FileSystem::getOSSlash() ) {
+					const std::string& to = rename.Info.Filepath;
+					path.replace( 0, from.size(), to, 0, directoryLength( to ) );
+				}
+			}
+			return path;
+		}
 		// Each rename undone is earlier than the one before it.
 		for ( size_t before = renameCount; !renamesTo.empty(); ) {
 			size_t latest = Moves::None;

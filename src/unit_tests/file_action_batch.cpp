@@ -4335,3 +4335,25 @@ UTEST( FileActionBatch, ArrivingTreeDeleteWaitsForChangesInsideIt ) {
 	// The rescan that found the subdirectory gone ran.
 	EXPECT_EQ( 4, destination.Scans );
 }
+
+// A Delete held to the next pass, whose directory the watch then finds renamed with the entry
+// back in it under another name: the move, delivered after the rename, names its source where
+// the rename put it.
+UTEST( FileActionBatch, ReleasedSourceIsNamedAfterItsDirectoryRename ) {
+	START_BATCH_TEST();
+	efsw::FileInfo directory = file.make( "n118", true );
+	efsw::FileInfo entry = file.make( "n118/n162", true );
+	ReplayListener replay;
+	FakeWatch other( 4, batch, &replay );
+	FakeWatch watch( 5, batch, &replay );
+	replay.Paths = { "/w2/n118", "/w2/n118/n162" };
+	watch.report( "/w2/n118/", "n162", efsw::Actions::Delete, at( entry, "/w2/n118/n162" ) );
+	runPass( batch, { &other, &watch } );
+	watch.report( "/w2/", "n175", efsw::Actions::Moved, directory );
+	watch.Next.back().Old = "n118";
+	watch.report( "/w2/n175/", "n171", efsw::Actions::Add, entry );
+	for ( int pass = 0; pass < 3; pass++ )
+		runPass( batch, { &other, &watch } );
+	const std::set<std::string> expected = { "/w2/n175", "/w2/n175/n171" };
+	EXPECT_TRUE( expected == replay.Paths );
+}
