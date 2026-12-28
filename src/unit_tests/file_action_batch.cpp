@@ -4509,7 +4509,31 @@ UTEST( FileActionBatch, EntryReturningIntoAMovedTreeAfterItsOwnMoveIsAnAdd ) {
 	EXPECT_TRUE( expected == replay.Paths );
 }
 
-// A Delete held to the next pass, whose directory the watch then finds renamed with the entry// A Delete held to the next pass, whose directory the watch then finds renamed with the entry// A Delete held to the next pass, whose directory the watch then finds renamed with the entry
+// A directory moves from a watch to another, which then finds it removed, in one pass. Both give
+// up its tree: the move is compared with the tree it left, which the second does not replace.
+UTEST( FileActionBatch, DirectoryRemovedAfterItsMoveKeepsTheTreeItLeft ) {
+	START_BATCH_TEST();
+	const efsw::FileInfo directory = file.make( "n69", true );
+	ReplayListener replay;
+	FakeWatch w1( 4, batch, &replay );
+	FakeWatch w0( 5, batch, &replay );
+	replay.Paths = { "/w1/n69", "/w1/n69/file.txt" };
+	w1.report( "/w1/", "n69", efsw::Actions::Delete, directory );
+	std::vector<efsw::FileInfoList> evidence( 1 );
+	evidence[0].push_back( at( file.Info, "/w1/n69/file.txt" ) );
+	w1.GiveUp.emplace_back( at( directory, "/w1/n69" ), std::move( evidence ) );
+	w0.report( "/w0/", "n69", efsw::Actions::Add, directory );
+	w0.report( "/w0/n69/", "file.txt", efsw::Actions::Delete, file.Info );
+	w0.report( "/w0/", "n69", efsw::Actions::Delete, directory );
+	w0.GiveUp.emplace_back( at( directory, "/w0/n69" ), std::vector<efsw::FileInfoList>( 1 ) );
+	w0.MissingTrees = { slashes( "/w0/n69" ), slashes( "/w0/n69/" ) };
+	for ( int pass = 0; pass < 3; pass++ )
+		runPass( batch, { &w1, &w0 } );
+	EXPECT_TRUE( replay.Errors.empty() );
+	EXPECT_TRUE( replay.Paths.empty() );
+}
+
+// A Delete held to the next pass, whose directory the watch then finds renamed with the entry// A Delete held to the next pass, whose directory the watch then finds renamed with the entry// A Delete held to the next pass, whose directory the watch then finds renamed with the entry// A Delete held to the next pass, whose directory the watch then finds renamed with the entry
 // back in it under another name: the move, delivered after the rename, names its source where
 // the rename put it.
 UTEST( FileActionBatch, ReleasedSourceIsNamedAfterItsDirectoryRename ) {

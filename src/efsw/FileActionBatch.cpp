@@ -221,10 +221,30 @@ void FileActionBatch::forget( Watcher* watcher ) {
 }
 
 void FileActionBatch::addSourceTree( const FileInfo& directory, std::vector<FileInfoList> lists ) {
-	if ( directory.Inode != 0 ) {
-		resetSourceIndex();
-		mSourceTrees[directory.identity()] = std::move( lists );
+	if ( directory.Inode == 0 )
+		return;
+	resetSourceIndex();
+	auto tree = mSourceTrees.find( directory.identity() );
+	if ( tree == mSourceTrees.end() ) {
+		mSourceTrees.emplace( directory.identity(), std::move( lists ) );
+		return;
 	}
+	// Given up again where it went: a move from where it was first given up is compared with
+	// the tree it left there. Only what was listed at this place is replaced.
+	const size_t length = directoryLength( directory.Filepath );
+	for ( FileInfoList& list : tree->second )
+		list.erase( std::remove_if( list.begin(), list.end(),
+									[&]( const FileInfo& entry ) {
+										return entry.Filepath.size() > length + 1 &&
+											   entry.Filepath[length] ==
+												   FileSystem::getOSSlash() &&
+											   0 == entry.Filepath.compare(
+														0, length, directory.Filepath, 0,
+														length );
+									} ),
+					list.end() );
+	for ( FileInfoList& list : lists )
+		tree->second.push_back( std::move( list ) );
 }
 
 void FileActionBatch::pruneSourceTrees() {
