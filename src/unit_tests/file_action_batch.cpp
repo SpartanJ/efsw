@@ -4567,7 +4567,7 @@ UTEST( FileActionBatch, MovedDirectoryIsComparedWithTheTreesGivenUpInsideIt ) {
 	EXPECT_TRUE( expected == replay.Paths );
 }
 
-// A Delete held to the next pass, whose directory the watch then finds renamed with the entry// A Delete held to the next pass, whose directory the watch then finds renamed with the entry// A Delete held to the next pass, whose directory the watch then finds renamed with the entry// A Delete held to the next pass, whose directory the watch then finds renamed with the entry// A Delete held to the next pass, whose directory the watch then finds renamed with the entry
+// A Delete held to the next pass, whose directory the watch then finds renamed with the entry
 // back in it under another name: the move, delivered after the rename, names its source where
 // the rename put it.
 UTEST( FileActionBatch, ReleasedSourceIsNamedAfterItsDirectoryRename ) {
