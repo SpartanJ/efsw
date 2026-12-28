@@ -2522,24 +2522,40 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 	if ( moves.Reconciled.empty() )
 		return;
 	const std::unordered_map<std::string, FileIdentity> roots = evidenceRoots();
-	// The entries that are halves of moves of their own. An identity may have passed through
-	// another registration before reaching a tree's snapshot: only the paths actually reported
-	// by its own move are excluded from the comparison.
-	std::unordered_map<FileIdentity, size_t, FileIdentityHash> movedOnTheirOwn;
+	// The entries that are halves of moves of their own, by the registration of each half: a
+	// registration's tree is compared without its own moves only, as nested registrations each
+	// report a move of their own. An identity may have passed through another registration
+	// before reaching a tree's snapshot: only the paths actually reported by its own move are
+	// excluded from the comparison.
+	typedef std::unordered_map<FileIdentity, size_t, FileIdentityHash> OwnMoves;
+	std::map<const Watcher*, OwnMoves> movedFrom, movedInto;
 	for ( size_t i = 0; i < mEvents.size(); i++ )
-		if ( moves.MoveOf[i] == i )
-			movedOnTheirOwn.emplace( mEvents[i].Info.identity(), i );
+		if ( moves.MoveOf[i] == i ) {
+			movedInto[mEvents[i].Owner].emplace( mEvents[i].Info.identity(), i );
+			movedFrom[mEvents[moves.SourceOf[i]].Owner].emplace( mEvents[i].Info.identity(), i );
+		}
 	// The moves of their own that leave a compared tree, and those that enter one, by the tree's
 	// move. An entry that left is deleted from its tree, unless its move was reported while the
 	// directory was still at its source; what moved with it leaves the tree, and what moved with
 	// one that entered is reported by its move.
-	std::unordered_map<std::string, size_t> sourceRoots, destinationRoots;
+	// The compared trees' roots, by the registration of each end: nested registrations each
+	// compare a tree of their own at the same path.
+	typedef std::unordered_map<std::string, size_t> Roots;
+	std::map<const Watcher*, Roots> sourceRoots, destinationRoots;
+	const Roots noRoots;
+	auto rootsOf = [&]( const std::map<const Watcher*, Roots>& roots,
+						const Watcher* owner ) -> const Roots& {
+		auto found = roots.find( owner );
+		return found == roots.end() ? noRoots : found->second;
+	};
 	size_t lastComparedMove = 0;
 	for ( size_t move : moves.Reconciled ) {
 		const std::string& source = mEvents[moves.SourceOf[move]].Info.Filepath;
 		const std::string& destination = mEvents[move].Info.Filepath;
-		sourceRoots[source.substr( 0, directoryLength( source ) )] = move;
-		destinationRoots[destination.substr( 0, directoryLength( destination ) )] = move;
+		sourceRoots[mEvents[moves.SourceOf[move]].Owner]
+				   [source.substr( 0, directoryLength( source ) )] = move;
+		destinationRoots[mEvents[move].Owner]
+						[destination.substr( 0, directoryLength( destination ) )] = move;
 		lastComparedMove = std::max( lastComparedMove, moves.SourceOf[move] );
 	}
 	// Most comparisons have no earlier source arrival. Do not allocate history storage or
@@ -2555,7 +2571,8 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 			 event.Superseded ||
 			 ( event.ActionType != Actions::Add && event.ActionType != Actions::Moved ) )
 			continue;
-		const size_t source = enclosingRoot( sourceRoots, event.Info.Filepath, Moves::None );
+		const size_t source =
+			enclosingRoot( rootsOf( sourceRoots, event.Owner ), event.Info.Filepath, Moves::None );
 		if ( source != Moves::None && i < moves.SourceOf[source] &&
 			 event.Owner == mEvents[moves.SourceOf[source]].Owner ) {
 			if ( !mScratch.PriorSource )
@@ -2566,7 +2583,16 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 		}
 	}
 	if ( history ) {
-		NearestDirectory<size_t> sources( sourceRoots, Moves::None );
+		std::map<const Watcher*, NearestDirectory<size_t>> nearest;
+		auto sourceTreeOf = [&]( const Watcher* owner, const std::string& path ) {
+			auto found = nearest.find( owner );
+			if ( found == nearest.end() )
+				found = nearest
+							.emplace( owner, NearestDirectory<size_t>( rootsOf( sourceRoots, owner ),
+																	   Moves::None ) )
+							.first;
+			return found->second.of( path );
+		};
 		// Reuse delivery scratch to select only trees with an earlier arrival or rename.
 		// The memoized lookup is shared with the indexing pass below.
 		std::vector<bool>& priorSources = mScratch.Converted;
@@ -2577,7 +2603,7 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 				 event.Superseded ||
 				 ( event.ActionType != Actions::Add && event.ActionType != Actions::Moved ) )
 				continue;
-			const size_t source = sources.of( event.Info.Filepath );
+			const size_t source = sourceTreeOf( event.Owner, event.Info.Filepath );
 			if ( source != Moves::None && i < moves.SourceOf[source] &&
 				 event.Owner == mEvents[moves.SourceOf[source]].Owner )
 				priorSources[source] = true;
@@ -2598,7 +2624,7 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 				   event.ActionType != Actions::Moved ) )
 				continue;
 			auto index = [&]( const std::string& path, Watcher* owner, size_t already ) {
-				const size_t source = sources.of( path );
+				const size_t source = sourceTreeOf( owner, path );
 				if ( source != already && source != Moves::None && priorSources[source] &&
 					 i < moves.SourceOf[source] &&
 					 owner == mEvents[moves.SourceOf[source]].Owner ) {
@@ -2679,9 +2705,9 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 		}
 	}
 	// The tree whose root contains the path, if any.
-	auto treeOf = []( const std::unordered_map<std::string, size_t>& roots,
-					  const std::string& path ) {
-		return enclosingRoot( roots, path, Moves::None );
+	auto treeOf = [&]( const std::map<const Watcher*, Roots>& roots, const Watcher* owner,
+					   const std::string& path ) {
+		return enclosingRoot( rootsOf( roots, owner ), path, Moves::None );
 	};
 	// The held Deletes inside a compared tree's source, and the held Adds inside its destination:
 	// halves of moves held to the next pass. The comparison counts them as deleted and created,
@@ -2692,11 +2718,11 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 		if ( held.Info.Inode == 0 )
 			continue;
 		if ( Actions::Delete == held.ActionType ) {
-			const size_t tree = treeOf( sourceRoots, held.Info.Filepath );
+			const size_t tree = treeOf( sourceRoots, held.Owner, held.Info.Filepath );
 			if ( Moves::None != tree )
 				heldDeletes[tree].push_back( h );
 		} else if ( Actions::Add == held.ActionType && !held.Canceled ) {
-			const size_t tree = treeOf( destinationRoots, held.Info.Filepath );
+			const size_t tree = treeOf( destinationRoots, held.Owner, held.Info.Filepath );
 			if ( Moves::None != tree )
 				heldAdds[tree].push_back( h );
 		}
@@ -2719,17 +2745,17 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 		if ( moves.MoveOf[i] != i )
 			continue;
 		const Event& source = mEvents[moves.SourceOf[i]];
-		size_t left = treeOf( sourceRoots, source.Info.Filepath );
+		size_t left = treeOf( sourceRoots, source.Owner, source.Info.Filepath );
 		// A destination rescan may discover the departure at the tree's arriving path, not
 		// the path it left. Its subtree still leaves the enclosing comparison as a whole.
 		if ( Moves::None == left ) {
-			const size_t arrived = treeOf( destinationRoots, source.Info.Filepath );
-			if ( Moves::None != arrived && source.Owner == mEvents[arrived].Owner )
+			const size_t arrived = treeOf( destinationRoots, source.Owner, source.Info.Filepath );
+			if ( Moves::None != arrived )
 				left = arrived;
 		}
 		if ( Moves::None != left && left != i )
 			leaving[left].push_back( i );
-		const size_t entered = treeOf( destinationRoots, mEvents[i].Info.Filepath );
+		const size_t entered = treeOf( destinationRoots, mEvents[i].Owner, mEvents[i].Info.Filepath );
 		if ( Moves::None != entered && entered != i )
 			entering[entered].push_back( i );
 	}
@@ -2772,6 +2798,28 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 
 		const std::string& sourceRoot = source.Info.Filepath;
 		const std::string& destinationRoot = destination.Info.Filepath;
+		// The move of its own of an entry of this tree: one of the registration the tree arrived
+		// in, or of the one it left.
+		const OwnMoves* ownInto = NULL;
+		const OwnMoves* ownFrom = NULL;
+		{
+			auto found = movedInto.find( destination.Owner );
+			if ( found != movedInto.end() )
+				ownInto = &found->second;
+			found = movedFrom.find( source.Owner );
+			if ( found != movedFrom.end() )
+				ownFrom = &found->second;
+		}
+		auto ownMove = [&]( const FileInfo& entry ) {
+			for ( const OwnMoves* own : { ownInto, ownFrom } ) {
+				if ( !own )
+					continue;
+				auto found = own->find( entry.identity() );
+				if ( found != own->end() )
+					return found->second;
+			}
+			return Moves::None;
+		};
 		TreeSide before, after;
 		before.RootLength = directoryLength( sourceRoot );
 		after.RootLength = directoryLength( destinationRoot );
@@ -2782,11 +2830,10 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 		};
 		auto reportedSeparately = [&]( const FileInfo& entry, size_t rootLength,
 									   const std::string& otherRoot, size_t otherLength ) {
-			auto own = movedOnTheirOwn.find( entry.identity() );
-			if ( own == movedOnTheirOwn.end() ||
-				 entry.isDirectory() != mEvents[own->second].Info.isDirectory() )
+			const size_t own = ownMove( entry );
+			if ( Moves::None == own || entry.isDirectory() != mEvents[own].Info.isDirectory() )
 				return false;
-			if ( !arrivedBefore.empty() && arrivedBefore[own->second] == move ) {
+			if ( !arrivedBefore.empty() && arrivedBefore[own] == move ) {
 				// Already delivered into this source: the parent carries it, and its own
 				// contents remain part of the parent's comparison at both ends.
 				return false;
@@ -2804,8 +2851,8 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 					   entry.Filepath.compare( rootLength, length - rootLength, path, otherLength,
 											   end - otherLength ) == 0;
 			};
-			return matches( mEvents[own->second].Info.Filepath ) ||
-				   matches( mEvents[moves.SourceOf[own->second]].Info.Filepath );
+			return matches( mEvents[own].Info.Filepath ) ||
+				   matches( mEvents[moves.SourceOf[own]].Info.Filepath );
 		};
 		// The entries still in the destination's tree where this move put them, that leave it on
 		// moves of their own: the destination's watch has not reported them gone, and will on a
@@ -2816,13 +2863,12 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 		for ( const FileInfo* entry : destinationTree ) {
 			if ( entry->Inode == 0 || !inside( *entry, destinationRoot, after.RootLength ) )
 				continue;
-			auto own = movedOnTheirOwn.find( entry->identity() );
-			if ( own == movedOnTheirOwn.end() ||
-				 entry->isDirectory() != mEvents[own->second].Info.isDirectory() ||
-				 ( !arrivedBefore.empty() && arrivedBefore[own->second] == move ) ||
-				 inside( mEvents[own->second].Info, destinationRoot, after.RootLength ) )
+			const size_t own = ownMove( *entry );
+			if ( Moves::None == own || entry->isDirectory() != mEvents[own].Info.isDirectory() ||
+				 ( !arrivedBefore.empty() && arrivedBefore[own] == move ) ||
+				 inside( mEvents[own].Info, destinationRoot, after.RootLength ) )
 				continue;
-			const std::string& from = mEvents[moves.SourceOf[own->second]].Info.Filepath;
+			const std::string& from = mEvents[moves.SourceOf[own]].Info.Filepath;
 			const size_t length = directoryLength( entry->Filepath );
 			const size_t end = directoryLength( from );
 			if ( end > before.RootLength && from[before.RootLength] == FileSystem::getOSSlash() &&
@@ -2830,7 +2876,7 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 				 length - after.RootLength == end - before.RootLength &&
 				 0 == entry->Filepath.compare( after.RootLength, length - after.RootLength, from,
 											   before.RootLength, end - before.RootLength ) )
-				staying.insert( own->second );
+				staying.insert( own );
 		}
 		// The entries that left the tree, by identity, with their moves; the directories among
 		// them, and those that entered it, whose trees moved with them.
@@ -2950,7 +2996,7 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 				after.ById.push_back( { entry->identity(), entry } );
 				continue;
 			}
-			const size_t own = movedOnTheirOwn.find( entry->identity() )->second;
+			const size_t own = ownMove( *entry );
 			if ( staying.count( own ) ) {
 				after.ById.push_back( { entry->identity(), entry } );
 				continue;

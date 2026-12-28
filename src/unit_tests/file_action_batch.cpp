@@ -4956,6 +4956,44 @@ UTEST( FileActionBatch, NestedWatchesCoveringBothHalvesEachGetTheMove ) {
 }
 
 // The same, for a directory with a file: each gets the directory's move alone.
+// A directory moves within a registration nested in an outer one, and an entry moves into it
+// from another nested registration. The outer registration gets both moves; the one the entry
+// arrived in compares its directory's tree and gets the entry's Add, which it reports alone, not
+// the outer registration's move.
+UTEST( FileActionBatch, NestedRegistrationComparesItsTreeWithoutTheOuterRegistrationsMoves ) {
+	for ( int order = 0; order < 2; order++ ) {
+		START_BATCH_TEST();
+		const efsw::FileInfo directory = file.make( "n31", true );
+		ReplayListener outerReplay, intoReplay, fromReplay;
+		FakeWatch outer( 4, batch, &outerReplay );
+		FakeWatch into( 5, batch, &intoReplay );
+		FakeWatch from( 6, batch, &fromReplay );
+		outerReplay.Paths = { "/w/w1/d", "/w/w1/d/n31", "/w/w3/n46" };
+		intoReplay.Paths = { "/w/w1/d", "/w/w1/d/n31" };
+		fromReplay.Paths = { "/w/w3/n46" };
+		from.report( "/w/w3/", "n46", efsw::Actions::Delete, at( file.Info, "/w/w3/n46" ) );
+		for ( FakeWatch* watch : { &outer, &into } ) {
+			watch->report( "/w/w1/d/", "n31", efsw::Actions::Delete, at( directory, "/w/w1/d/n31" ) );
+			watch->report( "/w/w1/", "n31", efsw::Actions::Add, at( directory, "/w/w1/n31" ) );
+			watch->GiveUp.emplace_back( at( directory, "/w/w1/d/n31" ),
+										std::vector<efsw::FileInfoList>( 1 ) );
+			watch->Tree = { at( file.Info, "/w/w1/n31/n92" ) };
+		}
+		outer.report( "/w/w3/", "n46", efsw::Actions::Delete, at( file.Info, "/w/w3/n46" ) );
+		outer.report( "/w/w1/n31/", "n92", efsw::Actions::Add, at( file.Info, "/w/w1/n31/n92" ) );
+		for ( int pass = 0; pass < 3; pass++ )
+			runPass( batch, order ? std::vector<FakeWatch*>{ &into, &from, &outer }
+								  : std::vector<FakeWatch*>{ &outer, &from, &into } );
+		const std::set<std::string> arrived = { "/w/w1/d", "/w/w1/n31", "/w/w1/n31/n92" };
+		EXPECT_TRUE( outerReplay.Errors.empty() );
+		EXPECT_TRUE( arrived == outerReplay.Paths );
+		EXPECT_TRUE( intoReplay.Errors.empty() );
+		EXPECT_TRUE( arrived == intoReplay.Paths );
+		EXPECT_TRUE( fromReplay.Errors.empty() );
+		EXPECT_TRUE( fromReplay.Paths.empty() );
+	}
+}
+
 UTEST( FileActionBatch, NestedWatchesCoveringAMovedDirectoryEachGetItsMove ) {
 	for ( int order = 0; order < 2; order++ ) {
 		START_BATCH_TEST();
