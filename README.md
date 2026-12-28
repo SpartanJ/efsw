@@ -203,6 +203,14 @@ moved between watches is changed inside while it arrives, on a heavily loaded sy
 directories may be scanned far enough apart that the comparison of its tree misses some of those
 changes, or reports part of them again. The changes made after its arrival are reported normally.
 
+The generic watcher sees each watched tree only as it is at each polling pass, not the operations
+between passes, so its move reporting is best-effort. When several operations touch the same
+entries within one polling interval, or when a heavily loaded system spreads the scans of the
+watches far apart, a move can be reported as a `Delete` and an `Add`, and changes inside a moved
+tree can be reported late or as separate events. In rare cases under heavy load, its events can
+disagree with the tree, for example an entry reported deleted twice. An application that needs an
+exact view should rescan the directories it is told about, or use a native backend.
+
 To find the other half of a move, events can be delayed. The order of the events of one watch is
 kept, but events of watches with the option can be delivered after later events of other watches.
 
