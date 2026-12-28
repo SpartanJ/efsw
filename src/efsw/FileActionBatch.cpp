@@ -89,6 +89,37 @@ static bool samePath( const std::string& a, const std::string& b ) {
 #endif
 }
 
+/// Whether the registration's own scans report the path: below its directory, and directly in
+/// it unless it is recursive. Compared with either separator on Windows.
+static bool covers( const Watcher* owner, const std::string& path ) {
+	if ( NULL == owner || owner->Directory.empty() )
+		return false;
+	const size_t length = directoryLength( owner->Directory );
+	if ( path.size() <= length + 1 )
+		return false;
+	auto slash = []( char c ) {
+#if EFSW_OS == EFSW_OS_WIN
+		return c == '/' || c == '\\';
+#else
+		return c == FileSystem::getOSSlash();
+#endif
+	};
+	for ( size_t i = 0; i < length; i++ ) {
+		const char a = owner->Directory[i];
+		const char b = path[i];
+		if ( a != b && !( slash( a ) && slash( b ) ) )
+			return false;
+	}
+	if ( !slash( path[length] ) )
+		return false;
+	if ( owner->Recursive )
+		return true;
+	for ( size_t i = length + 1; i < path.size(); i++ )
+		if ( slash( path[i] ) && i + 1 < path.size() )
+			return false;
+	return true;
+}
+
 /// @return The value of the directory among roots, by path without a final separator, that
 /// contains the path, not the path itself even when it ends with a separator; or none.
 template <typename Value>
@@ -1212,9 +1243,18 @@ bool FileActionBatch::matchMoves( Moves& moves ) {
 	// before the moves nested in it are considered. Then the rest, in collection order.
 	std::vector<std::pair<size_t, size_t>>& pairs = mScratch.Pairs;
 	pairs.clear();
+	// Halves of two registrations are one move only when neither covers the other's path: one
+	// that does reports that half itself, and the other's half is that registration's own.
+	auto ownHalves = [&]( size_t created, size_t removed ) {
+		const Watcher* adding = mEvents[created].Owner;
+		const Watcher* removing = mEvents[removed].Owner;
+		return adding == removing ||
+			   ( !covers( adding, mEvents[removed].Info.Filepath ) &&
+				 !covers( removing, mEvents[created].Info.Filepath ) );
+	};
 	candidates.forEach( [&]( const Candidates& identity ) {
 		if ( identity.Added == 1 && identity.Deleted == 1 && !identity.RenamedInBetween &&
-			 !mEvents[identity.Removed].Untracked )
+			 !mEvents[identity.Removed].Untracked && ownHalves( identity.Created, identity.Removed ) )
 			pairs.emplace_back( identity.Created, identity.Removed );
 	} );
 	for ( const auto& pair : nestedPairs )

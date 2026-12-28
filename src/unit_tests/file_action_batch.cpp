@@ -4994,6 +4994,33 @@ UTEST( FileActionBatch, NestedRegistrationComparesItsTreeWithoutTheOuterRegistra
 	}
 }
 
+// An outer registration reports an entry gone a pass before it finds where it went, while one
+// nested in it, scanned later, reports the entry gone in that next pass. The outer one's Add is
+// not the nested one's Delete's destination: the outer one reported that Delete itself. Each
+// keeps its own events.
+UTEST( FileActionBatch, OuterRegistrationsAddDoesNotPairANestedOnesDelete ) {
+	START_BATCH_TEST();
+	ReplayListener outerReplay, innerReplay;
+	FakeWatch outer( 4, batch, &outerReplay );
+	FakeWatch inner( 5, batch, &innerReplay );
+	outer.Directory = slashes( "/w/" );
+	outer.Recursive = true;
+	inner.Directory = slashes( "/w/w1/" );
+	inner.Recursive = true;
+	outerReplay.Paths = { "/w/w1/f" };
+	innerReplay.Paths = { "/w/w1/f" };
+	outer.report( "/w/w1/", "f", efsw::Actions::Delete, at( file.Info, "/w/w1/f" ) );
+	runPass( batch, { &outer, &inner } );
+	outer.report( "/w/out/", "f", efsw::Actions::Add, at( file.Info, "/w/out/f" ) );
+	inner.report( "/w/w1/", "f", efsw::Actions::Delete, at( file.Info, "/w/w1/f" ) );
+	for ( int pass = 0; pass < 3; pass++ )
+		runPass( batch, { &outer, &inner } );
+	EXPECT_TRUE( outerReplay.Errors.empty() );
+	EXPECT_TRUE( std::set<std::string>{ "/w/out/f" } == outerReplay.Paths );
+	EXPECT_TRUE( innerReplay.Errors.empty() );
+	EXPECT_TRUE( innerReplay.Paths.empty() );
+}
+
 UTEST( FileActionBatch, NestedWatchesCoveringAMovedDirectoryEachGetItsMove ) {
 	for ( int order = 0; order < 2; order++ ) {
 		START_BATCH_TEST();
