@@ -63,6 +63,7 @@ efsw-fuzz [seed] [rounds] [options]
 | `--maxops N` | At most N operations per round. Default 8. |
 | `--optall` | All four registrations opt in to `ReportCrossDirectoryMoves`; by default `w3` doesn't. |
 | `--nested` | Also register the root, not recursively, so the `w*` registrations are nested in it. |
+| `--outer` | Also register the root recursively, over `w*` and `out`. Only on backends that accept nested registrations. |
 | `--strict` | Don't accept the polling backends' conventions; see below. |
 | `--verbose` | Also print the rounds that pass. |
 
@@ -72,6 +73,19 @@ unwatched `out` directory that entries can leave to and come back from. Each rou
 `--maxops` operations: create a file, make a directory, rename (into any directory, sometimes to
 a new name), remove a tree, append to a file, or sleep part of a polling interval, so that the
 operations fall into different passes.
+
+Each registration is checked on its own: its events are applied, in the order it got them, to its
+own model of what it covers, and the model must end equal to what it covers of the real trees. A
+`Moved` event a registration gets from a path outside it, a move between registrations, also
+stands for the half of the registration the entry left. Any other registration that covers only
+one of the move's paths, such as one nested in a registration covering both, must get its own half
+as a `Delete` or an `Add`. A move reported as a `Delete` and an `Add` is always accepted.
+
+A round ends when every registration has settled: a marker file, `.efsw-fuzz-settle`, is created
+in each registration's directory and then removed, and the fuzzer waits for both events of each.
+The events of one registration keep their order, so by then each has reported everything the
+round's operations did to it, however loaded the machine is. Marker events are not part of the
+models.
 
 It exits with 0 if no round failed, 1 if one did, and 2 on a usage or setup error. The last
 line is always:
@@ -91,6 +105,10 @@ These five layouts cover the cases the fuzzer was used for. Each runs 25 rounds 
 | Nested generic | `--generic --nested` | Nested registrations on the polling backend |
 | Native | none | The platform's backend: inotify, FSEvents or kqueue |
 | Nested native | `--nested` | Nested registrations on the platform's backend |
+| Outer | `--outer`, with or without `--generic` | Registrations nested in a recursive one, each keeping its own view |
+
+The outer layout needs a backend that accepts a registration inside another recursive one:
+kqueue, FSEvents, and both Windows backends. Elsewhere its `addWatch` fails and it exits with 2.
 
 ### Campaigns
 
@@ -133,13 +151,13 @@ The `(0)` after a rename is its return value. The errors:
 | `Moved onto existing O -> P` | A move onto a path the listener has. |
 | `Moved between directories without the option` | A Moved between two directories, in one registration or two, that didn't both opt in to `ReportCrossDirectoryMoves`. |
 | `event outside its registration` | An event whose path is outside the registration that reported it. |
+| `no Add of the settle marker`, `no Delete of the settle marker` | A registration didn't report its marker within 20 seconds, or 200 polling intervals if longer: it lost the event, or stalled. |
 | `missing from replay: P` | A real entry no event reported. |
 | `extra in replay: P` | An entry the events left that is gone. |
 
-After a failing round, the model is reset to the real trees and the next round starts from
-there. A round that got none of its events, or only part of them, followed by a round whose
-events start with the missing ones, means events arrived after the fuzzer stopped waiting for
-them. That happens under heavy load: it is late delivery, not an ordering bug.
+Each error ends with the name of the registration whose model it is about, such as `[w2]`, or
+`[root]` for the root's registration. After a failing round, each model is reset to the real trees
+and the next round starts from there.
 
 Two conventions of the polling backends are accepted unless `--strict` is given:
 - a directory's Delete may come before the Deletes of its contents;
