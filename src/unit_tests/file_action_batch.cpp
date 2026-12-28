@@ -4533,7 +4533,41 @@ UTEST( FileActionBatch, DirectoryRemovedAfterItsMoveKeepsTheTreeItLeft ) {
 	EXPECT_TRUE( replay.Paths.empty() );
 }
 
-// A Delete held to the next pass, whose directory the watch then finds renamed with the entry// A Delete held to the next pass, whose directory the watch then finds renamed with the entry// A Delete held to the next pass, whose directory the watch then finds renamed with the entry// A Delete held to the next pass, whose directory the watch then finds renamed with the entry
+// A directory moves to another watch. Its own watch finds it gone first, and gives up a directory
+// inside it with that one's contents; the parent's then reports it deleted, its listing emptied.
+// The directory's move is compared with what the one inside it held too.
+UTEST( FileActionBatch, MovedDirectoryIsComparedWithTheTreesGivenUpInsideIt ) {
+	START_BATCH_TEST();
+	const efsw::FileInfo moved = file.make( "n86", true );
+	const efsw::FileInfo inner = file.make( "d", true );
+	const efsw::FileInfo left = file.make( "n81" );
+	const efsw::FileInfo a = file.make( "n102" );
+	const efsw::FileInfo b = file.make( "n19" );
+	ReplayListener replay;
+	FakeWatch w2( 4, batch, &replay );
+	FakeWatch w0( 5, batch, &replay );
+	replay.Paths = { "/w2/n86", "/w2/n86/n81", "/w2/n86/d", "/w2/n86/d/n102", "/w2/n86/d/n19" };
+	w2.report( "/w2/n86/", "n81", efsw::Actions::Delete, at( left, "/w2/n86/n81" ) );
+	w2.report( "/w2/n86/", "d", efsw::Actions::Delete, at( inner, "/w2/n86/d" ) );
+	std::vector<efsw::FileInfoList> contents( 2 );
+	contents[0] = { at( a, "/w2/n86/d/n102" ), at( b, "/w2/n86/d/n19" ) };
+	w2.GiveUp.emplace_back( at( inner, "/w2/n86/d" ), std::move( contents ) );
+	w2.report( "/w2/", "n86", efsw::Actions::Delete, at( moved, "/w2/n86" ) );
+	w2.GiveUp.emplace_back( at( moved, "/w2/n86" ), std::vector<efsw::FileInfoList>( 1 ) );
+	w0.report( "/w0/", "n86", efsw::Actions::Add, at( moved, "/w0/n86" ) );
+	w0.report( "/w0/n86/", "d", efsw::Actions::Add, at( inner, "/w0/n86/d" ) );
+	w0.report( "/w0/n86/d/", "n19", efsw::Actions::Add, at( b, "/w0/n86/d/n19" ) );
+	w0.report( "/w0/", "n81", efsw::Actions::Add, at( left, "/w0/n81" ) );
+	w0.Tree = { at( inner, "/w0/n86/d" ), at( a, "/w0/n86/d/n102" ), at( b, "/w0/n86/d/n19" ) };
+	for ( int pass = 0; pass < 3; pass++ )
+		runPass( batch, { &w2, &w0 } );
+	EXPECT_TRUE( replay.Errors.empty() );
+	const std::set<std::string> expected = { "/w0/n86", "/w0/n86/d", "/w0/n86/d/n102",
+											 "/w0/n86/d/n19", "/w0/n81" };
+	EXPECT_TRUE( expected == replay.Paths );
+}
+
+// A Delete held to the next pass, whose directory the watch then finds renamed with the entry// A Delete held to the next pass, whose directory the watch then finds renamed with the entry// A Delete held to the next pass, whose directory the watch then finds renamed with the entry// A Delete held to the next pass, whose directory the watch then finds renamed with the entry// A Delete held to the next pass, whose directory the watch then finds renamed with the entry
 // back in it under another name: the move, delivered after the rename, names its source where
 // the rename put it.
 UTEST( FileActionBatch, ReleasedSourceIsNamedAfterItsDirectoryRename ) {
