@@ -3061,6 +3061,15 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 		};
 		std::vector<std::pair<const FileInfo*, const FileInfo*>> differing;
 		const FileInfo* const none = NULL;
+		// An entry that left the tree on a move of its own, found in the destination's tree too:
+		// it came back after that move, from where the move put it. Not where the tree's source
+		// had it: it is deleted from there, and arrived.
+		auto cameBack = [&]( const FileInfo* entry ) {
+			if ( leftTree.empty() )
+				return false;
+			auto left = leftTree.find( entry->identity() );
+			return left != leftTree.end() && !staying.count( left->second );
+		};
 		for ( size_t b = 0, a = 0; b < before.ById.size() || a < after.ById.size(); ) {
 			const TreeEntry& key =
 				b < before.ById.size() &&
@@ -3078,7 +3087,10 @@ void FileActionBatch::reconcileTrees( Moves& moves ) {
 					differing.emplace_back( none, after.ById[a].Info );
 				else if ( aEnd == a )
 					differing.emplace_back( before.ById[b].Info, none );
-				else if ( !samePlace( before.ById[b].Info, after.ById[a].Info ) )
+				else if ( cameBack( before.ById[b].Info ) ) {
+					differing.emplace_back( before.ById[b].Info, none );
+					differing.emplace_back( none, after.ById[a].Info );
+				} else if ( !samePlace( before.ById[b].Info, after.ById[a].Info ) )
 					differing.emplace_back( before.ById[b].Info, after.ById[a].Info );
 			} else {
 				// Both ends are sorted by path below the root: the links at the same path are
