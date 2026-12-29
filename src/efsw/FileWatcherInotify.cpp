@@ -296,6 +296,22 @@ void FileWatcherInotify::removeWatchLocked( WatcherInotify* watch, bool skipInot
 	if ( watch->Removed )
 		return;
 
+	// A followed link below goes with it, unless another link of its registration to the same
+	// target is left outside: its watch moves there, as when the link itself goes.
+	if ( !mFollowedLinks.empty() ) {
+		std::vector<WatcherInotify*> below;
+		for ( WatcherInotify* child : watch->Children )
+			below.push_back( child );
+		while ( !below.empty() ) {
+			WatcherInotify* child = below.back();
+			below.pop_back();
+			if ( mFollowedLinks.count( child ) && handOverFollowedLinkLocked( child, watch ) )
+				continue;
+			for ( WatcherInotify* grandchild : child->Children )
+				below.push_back( grandchild );
+		}
+	}
+
 	// Every watch below this one belongs to the same registration and must go with it;
 	// otherwise their Parent chain would point to a deleted watch. The subtree is walked
 	// through the child links, so the cost does not depend on the other watched directories.
@@ -311,7 +327,8 @@ void FileWatcherInotify::removeWatchLocked( WatcherInotify* watch, bool skipInot
 		unregisterWatchLocked( subtree[i], false );
 }
 
-bool FileWatcherInotify::handOverFollowedLinkLocked( WatcherInotify* link ) {
+bool FileWatcherInotify::handOverFollowedLinkLocked( WatcherInotify* link,
+													const WatcherInotify* leaving ) {
 	auto others = mOtherLinks.equal_range( link->Directory );
 	for ( auto it = others.first; it != others.second; ) {
 		if ( it->second.first->ID != link->ID ) {
@@ -328,10 +345,10 @@ bool FileWatcherInotify::handOverFollowedLinkLocked( WatcherInotify* link ) {
 		FileSystem::dirAddSlashAtEnd( target );
 		if ( target != link->Directory )
 			continue;
-		// Not a link inside the target, which goes with it.
+		// Not a link inside the target, or inside the watch leaving, which go with them.
 		bool inside = false;
 		for ( WatcherInotify* up = parent; NULL != up && !inside; up = up->Parent )
-			inside = up == link;
+			inside = up == link || up == leaving;
 		if ( inside )
 			continue;
 		setParentLocked( link, parent );
@@ -860,23 +877,32 @@ void FileWatcherInotify::moveFollowedLink( WatcherInotify* watch, const std::str
 	bool followAgain = false;
 	{
 		Lock lock( mWatchesLock );
-		auto range = mWatchesRef.equal_range( oldDirectory );
-		for ( auto it = range.first; it != range.second; ++it ) {
+		// Within the registration, its own watch of the old directory, whatever other
+		// registrations watch it too: they follow their links with their own events.
+		WatcherInotify* own = absolute ? findWatchLocked( oldDirectory, watch->ID ) : watch;
+		if ( NULL != own ) {
 			if ( !mOtherLinks.empty() )
-				moveOtherLinkLocked( it->second, oldName, watch, filename );
-			WatcherInotify* link = followedLinkLocked( it->second, oldName );
-			if ( NULL == link )
-				continue;
-			if ( it->second->ID == watch->ID ) {
+				moveOtherLinkLocked( own, oldName, watch, filename );
+			if ( WatcherInotify* link = followedLinkLocked( own, oldName ) ) {
 				setParentLocked( link, watch );
 				mFollowedLinks[link] = filename;
-			} else {
-				// Left that registration: the one it entered follows it, as a new link.
-				if ( !handOverFollowedLinkLocked( link ) )
-					removeWatchLocked( link );
-				followAgain = true;
 			}
-			break;
+		} else {
+			auto range = mWatchesRef.equal_range( oldDirectory );
+			for ( auto it = range.first; it != range.second; ++it ) {
+				// A registration that watches the destination too keeps its link.
+				const bool stays = NULL != findWatchLocked( watch->Directory, it->second->ID );
+				if ( !stays && !mOtherLinks.empty() )
+					moveOtherLinkLocked( it->second, oldName, watch, filename );
+				WatcherInotify* link = followedLinkLocked( it->second, oldName );
+				if ( NULL == link )
+					continue;
+				// The one it entered follows it, as a new link.
+				followAgain = true;
+				// Left that registration.
+				if ( !stays && !handOverFollowedLinkLocked( link ) )
+					removeWatchLocked( link );
+			}
 		}
 	}
 	if ( followAgain )

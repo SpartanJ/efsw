@@ -593,3 +593,239 @@ UTEST( Symlink, RemovingTheDirectoryOfAFollowedLinkDoesNotReportItsIntactTargetD
 UTEST( Symlink, RemovingTheDirectoryOfAFollowedLinkAfterItsTargetReportsItsEntriesDeleted ) {
 	checkRemovedLink( true, true, utest_result );
 }
+
+namespace {
+
+// Two registrations follow links to one directory, which holds a link to a target: each
+// registration follows that link too. The link renamed, each keeps the target watched. Both
+// registration orders: each registration's watch of the directory must change its own link.
+void checkLinkFollowedByTwoRegistrations( bool secondFirst, int* utest_result ) {
+	const std::string root = getTemporaryDirectory();
+	const std::string first = root + "/first";
+	const std::string second = root + "/second";
+	const std::string shared = root + "/shared";
+	const std::string target = root + "/target";
+	ASSERT_TRUE( createDirectory( root ) );
+	ASSERT_TRUE( createDirectory( first ) );
+	ASSERT_TRUE( createDirectory( second ) );
+	ASSERT_TRUE( createDirectory( shared ) );
+	ASSERT_TRUE( createDirectory( target ) );
+	try {
+		std::filesystem::create_symlink( shared, first + "/link" );
+		std::filesystem::create_symlink( shared, second + "/link" );
+		std::filesystem::create_symlink( target, shared + "/inner" );
+	} catch ( const std::filesystem::filesystem_error& error ) {
+		if ( !symlinkUnavailable( error ) )
+			throw;
+		removeDirectory( root );
+		UTEST_SKIP( "symbolic links are unavailable in this environment" );
+	}
+
+	TestListener firstListener;
+	TestListener secondListener;
+	efsw::FileWatcher fileWatcher( useGeneric, 100 );
+	fileWatcher.followSymlinks( true );
+	fileWatcher.allowOutOfScopeLinks( true );
+	if ( secondFirst )
+		ASSERT_TRUE( fileWatcher.addWatch( second, &secondListener, true ) > 0 );
+	ASSERT_TRUE( fileWatcher.addWatch( first, &firstListener, true ) > 0 );
+	if ( !secondFirst )
+		ASSERT_TRUE( fileWatcher.addWatch( second, &secondListener, true ) > 0 );
+	fileWatcher.watch();
+	EXPECT_TRUE( waitForPending( firstListener, first ) );
+	EXPECT_TRUE( waitForPending( secondListener, second ) );
+	EXPECT_TRUE( createFile( target + "/before.txt", "x" ) );
+	const bool followed = firstListener.waitForActions( efsw::Actions::Add, "before.txt", 3000 ) &&
+						  secondListener.waitForActions( efsw::Actions::Add, "before.txt", 3000 );
+	if ( !followed ) {
+		fileWatcher.removeWatch( first );
+		fileWatcher.removeWatch( second );
+		removeDirectory( root );
+		// The generic watcher follows no link to a directory another registration watches.
+		if ( useGeneric )
+			UTEST_SKIP( "the generic watcher follows the links for one registration" );
+		ASSERT_FALSE( followsLinks() );
+		UTEST_SKIP( "the backend does not follow the links" );
+	}
+
+	EXPECT_TRUE( renameFile( shared + "/inner", shared + "/renamed" ) );
+	// Twice, as for one registration: kqueue may follow the renamed link a pass later.
+	for ( int i = 0; i < 2; i++ ) {
+		EXPECT_TRUE( waitForPending( firstListener, first ) );
+		EXPECT_TRUE( waitForPending( secondListener, second ) );
+	}
+	EXPECT_TRUE( createFile( target + "/after.txt", "x" ) );
+	EXPECT_TRUE( firstListener.waitForActions( efsw::Actions::Add, "after.txt", 3000 ) );
+	EXPECT_TRUE( secondListener.waitForActions( efsw::Actions::Add, "after.txt", 3000 ) );
+
+	fileWatcher.removeWatch( first );
+	fileWatcher.removeWatch( second );
+	removeDirectory( root );
+}
+
+} // namespace
+
+// Two registrations follow links to two directories, the second registration the second
+// directory first, and both follow a link in the first directory to a target. The link moved to
+// the second directory, as one move: each registration's watch of each directory changes its
+// own link, so the target stays watched for both.
+UTEST( Symlink, LinkFollowedByTwoRegistrationsKeepsItsTargetWatchedForBothWhenMoved ) {
+	const std::string root = getTemporaryDirectory();
+	const std::string first = root + "/first";
+	const std::string second = root + "/second";
+	const std::string shared = root + "/shared";
+	const std::string other = root + "/other";
+	const std::string target = root + "/target";
+	ASSERT_TRUE( createDirectory( root ) );
+	ASSERT_TRUE( createDirectory( first ) );
+	ASSERT_TRUE( createDirectory( second ) );
+	ASSERT_TRUE( createDirectory( shared ) );
+	ASSERT_TRUE( createDirectory( other ) );
+	ASSERT_TRUE( createDirectory( target ) );
+	try {
+		std::filesystem::create_symlink( shared, first + "/shared" );
+		std::filesystem::create_symlink( shared, second + "/shared" );
+		std::filesystem::create_symlink( target, shared + "/inner" );
+	} catch ( const std::filesystem::filesystem_error& error ) {
+		if ( !symlinkUnavailable( error ) )
+			throw;
+		removeDirectory( root );
+		UTEST_SKIP( "symbolic links are unavailable in this environment" );
+	}
+
+	TestListener firstListener;
+	TestListener secondListener;
+	efsw::FileWatcher fileWatcher( useGeneric, 100 );
+	fileWatcher.followSymlinks( true );
+	fileWatcher.allowOutOfScopeLinks( true );
+	const std::vector<efsw::WatcherOption> moves{
+		efsw::WatcherOption( efsw::Options::ReportCrossDirectoryMoves, 1 ) };
+	ASSERT_TRUE( fileWatcher.addWatch( first, &firstListener, true, moves ) > 0 );
+	ASSERT_TRUE( fileWatcher.addWatch( second, &secondListener, true, moves ) > 0 );
+	fileWatcher.watch();
+	EXPECT_TRUE( waitForPending( firstListener, first ) );
+	EXPECT_TRUE( waitForPending( secondListener, second ) );
+	EXPECT_TRUE( createFile( target + "/before.txt", "x" ) );
+	const bool followed = firstListener.waitForActions( efsw::Actions::Add, "before.txt", 3000 ) &&
+						  secondListener.waitForActions( efsw::Actions::Add, "before.txt", 3000 );
+	if ( !followed ) {
+		fileWatcher.removeWatch( first );
+		fileWatcher.removeWatch( second );
+		removeDirectory( root );
+		// The generic watcher follows no link to a directory another registration watches.
+		if ( useGeneric )
+			UTEST_SKIP( "the generic watcher follows the links for one registration" );
+		ASSERT_FALSE( followsLinks() );
+		UTEST_SKIP( "the backend does not follow the links" );
+	}
+
+	// The second registration follows the other directory first. Twice each: kqueue may report
+	// the marker in the scan that finds the link, before it follows it.
+	try {
+		std::filesystem::create_symlink( other, second + "/other" );
+		EXPECT_TRUE( waitForPending( secondListener, second ) );
+		EXPECT_TRUE( waitForPending( secondListener, second ) );
+		std::filesystem::create_symlink( other, first + "/other" );
+		EXPECT_TRUE( waitForPending( firstListener, first ) );
+		EXPECT_TRUE( waitForPending( firstListener, first ) );
+	} catch ( const std::filesystem::filesystem_error& ) {
+		ASSERT_TRUE( false );
+	}
+	EXPECT_TRUE( createFile( other + "/followed.txt", "x" ) );
+	EXPECT_TRUE( firstListener.waitForActions( efsw::Actions::Add, "followed.txt", 3000 ) );
+	EXPECT_TRUE( secondListener.waitForActions( efsw::Actions::Add, "followed.txt", 3000 ) );
+
+	EXPECT_TRUE( renameFile( shared + "/inner", other + "/inner" ) );
+	for ( int i = 0; i < 2; i++ ) {
+		EXPECT_TRUE( waitForPending( firstListener, first ) );
+		EXPECT_TRUE( waitForPending( secondListener, second ) );
+	}
+	EXPECT_TRUE( createFile( target + "/after.txt", "x" ) );
+	EXPECT_TRUE( firstListener.waitForActions( efsw::Actions::Add, "after.txt", 3000 ) );
+	EXPECT_TRUE( secondListener.waitForActions( efsw::Actions::Add, "after.txt", 3000 ) );
+
+	fileWatcher.removeWatch( first );
+	fileWatcher.removeWatch( second );
+	removeDirectory( root );
+}
+
+UTEST( Symlink, LinkFollowedByTwoRegistrationsKeepsItsTargetWatchedForBothWhenRenamed ) {
+	checkLinkFollowedByTwoRegistrations( false, utest_result );
+}
+
+UTEST( Symlink, LinkFollowedByTwoRegistrationsKeepsItsTargetWatchedWhenRenamedInReverseOrder ) {
+	checkLinkFollowedByTwoRegistrations( true, utest_result );
+}
+
+namespace {
+
+// Two links of the watch to one target, in watched/a and watched/b. The directory of one of them
+// leaves the watch, moved out or removed: the target is still watched, through the other link.
+void checkLinkDirectoryLeaving( const std::string& leaving, bool removed, int* utest_result ) {
+	const std::string root = getTemporaryDirectory();
+	const std::string watched = root + "/watched";
+	const std::string outside = root + "/outside";
+	const std::string away = root + "/away";
+	ASSERT_TRUE( createDirectory( root ) );
+	ASSERT_TRUE( createDirectory( watched ) );
+	ASSERT_TRUE( createDirectory( watched + "/a" ) );
+	ASSERT_TRUE( createDirectory( watched + "/b" ) );
+	ASSERT_TRUE( createDirectory( outside ) );
+	ASSERT_TRUE( createDirectory( away ) );
+	try {
+		std::filesystem::create_symlink( outside, watched + "/a/link" );
+		std::filesystem::create_symlink( outside, watched + "/b/link" );
+	} catch ( const std::filesystem::filesystem_error& error ) {
+		if ( !symlinkUnavailable( error ) )
+			throw;
+		removeDirectory( root );
+		UTEST_SKIP( "symbolic links are unavailable in this environment" );
+	}
+
+	TestListener listener;
+	efsw::FileWatcher fileWatcher( useGeneric, 100 );
+	fileWatcher.followSymlinks( true );
+	fileWatcher.allowOutOfScopeLinks( true );
+	ASSERT_TRUE( fileWatcher.addWatch( watched, &listener, true ) > 0 );
+	fileWatcher.watch();
+	EXPECT_TRUE( waitForPending( listener, watched ) );
+	EXPECT_TRUE( createFile( outside + "/before.txt", "x" ) );
+	if ( !listener.waitForActions( efsw::Actions::Add, "before.txt", 3000 ) ) {
+		fileWatcher.removeWatch( watched );
+		removeDirectory( root );
+		ASSERT_FALSE( followsLinks() );
+		UTEST_SKIP( "the backend does not follow the links" );
+	}
+
+	const std::string name( leaving.substr( 1 ) );
+	if ( removed )
+		EXPECT_TRUE( removeDirectory( watched + leaving ) );
+	else
+		EXPECT_TRUE( renameFile( watched + leaving, away + leaving ) );
+	EXPECT_TRUE( listener.waitForActions( efsw::Actions::Delete, name, 3000 ) );
+	EXPECT_TRUE( waitForPending( listener, watched ) );
+	EXPECT_TRUE( waitForPending( listener, watched ) );
+	EXPECT_TRUE( createFile( outside + "/kept.txt", "x" ) );
+	EXPECT_TRUE( listener.waitForActions( efsw::Actions::Add, "kept.txt", 3000 ) );
+
+	fileWatcher.removeWatch( watched );
+	removeDirectory( root );
+}
+
+} // namespace
+
+UTEST( Symlink, MovingOutTheFirstLinksDirectoryKeepsTheTargetWatched ) {
+	checkLinkDirectoryLeaving( "/a", false, utest_result );
+}
+
+UTEST( Symlink, MovingOutTheSecondLinksDirectoryKeepsTheTargetWatched ) {
+	checkLinkDirectoryLeaving( "/b", false, utest_result );
+}
+
+UTEST( Symlink, RemovingTheFirstLinksDirectoryKeepsTheTargetWatched ) {
+	checkLinkDirectoryLeaving( "/a", true, utest_result );
+}
+
+UTEST( Symlink, RemovingTheSecondLinksDirectoryKeepsTheTargetWatched ) {
+	checkLinkDirectoryLeaving( "/b", true, utest_result );
+}

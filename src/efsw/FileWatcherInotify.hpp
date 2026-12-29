@@ -158,8 +158,9 @@ class FileWatcherInotify : public FileWatcherImpl {
 	/// or a move of the link finds them by name. Changed under mWatchesLock.
 	std::unordered_map<WatcherInotify*, std::string> mFollowedLinks;
 	/// Follows a followed link's rename or move to the watch's directory: within the
-	/// registration its watch changes parent and name; from another, the old one is removed
-	/// and this registration follows the link again.
+	/// registration its watch changes parent and name; from another, the old one is removed,
+	/// unless that registration watches the destination too, and this registration follows the
+	/// link again.
 	void moveFollowedLink( WatcherInotify* watch, const std::string& filename,
 						   const std::string& oldFilename );
 
@@ -183,8 +184,10 @@ class FileWatcherInotify : public FileWatcherImpl {
 
 	/// A followed link goes: its watch moves to another link of its registration to the same
 	/// target, if one is left, so that the target is still watched. mWatchesLock must be held.
+	/// @param leaving A watch being removed with the link inside it: links inside it are not
+	/// left.
 	/// @return Whether it moved; if not, the caller removes it.
-	bool handOverFollowedLinkLocked( WatcherInotify* link );
+	bool handOverFollowedLinkLocked( WatcherInotify* link, const WatcherInotify* leaving = NULL );
 
 	/// The watches with pending directories that renameWatchedDirectoriesLocked() relocated.
 	std::vector<WatcherInotify*> mRelocated;
