@@ -293,8 +293,10 @@ void checkTwoLinksToOneTarget( const std::string& removedFirst, const std::strin
 	EXPECT_TRUE( createFile( outside + "/kept.txt", "x" ) );
 	EXPECT_TRUE( listener.waitForActions( efsw::Actions::Add, "kept.txt", 3000 ) );
 
+	// Its Delete, not the first link's: kqueue reports each directory apart, the marker's maybe
+	// before.
+	listener.clearEvents();
 	ASSERT_EQ( 0, std::remove( ( watched + removedLast ).c_str() ) );
-	// Its Delete: kqueue reports each directory apart, the marker's maybe before.
 	EXPECT_TRUE( listener.waitForActions( efsw::Actions::Delete, "link", 3000 ) );
 	EXPECT_TRUE( waitForPending( listener, watched ) );
 	listener.clearEvents();
@@ -550,8 +552,12 @@ void checkRemovedLink( bool targetRemoved, bool withParent, int* utest_result ) 
 	}
 	listener.clearEvents();
 
-	if ( targetRemoved )
+	// The target gone first, as its watch reports it: kqueue may otherwise see both go in one
+	// pass, and remove the link's watch before that watch reports the target.
+	if ( targetRemoved ) {
 		removeDirectory( outside );
+		EXPECT_TRUE( listener.waitForActions( efsw::Actions::Delete, "still.txt", 3000 ) );
+	}
 	if ( withParent ) {
 		// Removes the link, not its target.
 		removeDirectory( holder );
@@ -562,10 +568,7 @@ void checkRemovedLink( bool targetRemoved, bool withParent, int* utest_result ) 
 	}
 	EXPECT_TRUE( waitForAllPending( listener, watched ) );
 	const bool reported = listener.indexOf( efsw::Actions::Delete, "still.txt" ) != -1;
-	// A native backend reports a directory leaving by its Delete alone: the entries of a target
-	// gone with it are reported only if it saw the target go first.
-	if ( !withParent || !targetRemoved || useGeneric )
-		EXPECT_EQ( targetRemoved, reported );
+	EXPECT_EQ( targetRemoved, reported );
 	if ( !targetRemoved ) {
 		EXPECT_EQ( -1, listener.indexOf( efsw::Actions::Delete, "sub" ) );
 		EXPECT_EQ( -1, listener.indexOf( efsw::Actions::Delete, "deep.txt" ) );
