@@ -20,6 +20,18 @@ static bool symlinkUnavailable( const std::filesystem::filesystem_error& error )
 #endif
 }
 
+// The backends that follow links: where they do, a link not followed fails a test. On Windows
+// no backend follows them: the generic watcher sees no link there.
+static bool followsLinks() {
+#if EFSW_PLATFORM == EFSW_PLATFORM_INOTIFY || EFSW_PLATFORM == EFSW_PLATFORM_KQUEUE
+	return true;
+#elif EFSW_PLATFORM == EFSW_PLATFORM_WIN32
+	return false;
+#else
+	return useGeneric;
+#endif
+}
+
 UTEST( Symlink, FollowSymlinkToDirectory ) {
 	std::string testDir = getTemporaryDirectory();
 	std::string targetDir = testDir + "/real_target";
@@ -139,6 +151,7 @@ UTEST( Symlink, FollowedLinkMovedOutStopsReporting ) {
 	if ( !listener.waitForActions( efsw::Actions::Add, "before.txt", 3000 ) ) {
 		fileWatcher.removeWatch( watched );
 		removeDirectory( root );
+		ASSERT_FALSE( followsLinks() );
 		UTEST_SKIP( "the backend does not follow the link" );
 	}
 
@@ -190,6 +203,7 @@ UTEST( Symlink, FollowedLinkRenamedThenMovedOutStopsReporting ) {
 	if ( !listener.waitForActions( efsw::Actions::Add, "before.txt", 3000 ) ) {
 		fileWatcher.removeWatch( watched );
 		removeDirectory( root );
+		ASSERT_FALSE( followsLinks() );
 		UTEST_SKIP( "the backend does not follow the link" );
 	}
 
@@ -270,6 +284,7 @@ void checkTwoLinksToOneTarget( const std::string& removedFirst, const std::strin
 	if ( !listener.waitForActions( efsw::Actions::Add, "before.txt", 3000 ) ) {
 		fileWatcher.removeWatch( watched );
 		removeDirectory( root );
+		ASSERT_FALSE( followsLinks() );
 		UTEST_SKIP( "the backend does not follow the links" );
 	}
 
@@ -325,6 +340,7 @@ void checkRenamedOtherLink( const std::string& renamedFrom, const std::string& r
 	if ( !listener.waitForActions( efsw::Actions::Add, "before.txt", 3000 ) ) {
 		fileWatcher.removeWatch( watched );
 		removeDirectory( root );
+		ASSERT_FALSE( followsLinks() );
 		UTEST_SKIP( "the backend does not follow the links" );
 	}
 
@@ -379,6 +395,7 @@ UTEST( Symlink, FollowedLinkKeepsItsTargetPathWhenItsDirectoryIsRenamed ) {
 	if ( !listener.waitForActions( efsw::Actions::Add, "before.txt", 3000 ) ) {
 		fileWatcher.removeWatch( watched );
 		removeDirectory( root );
+		ASSERT_FALSE( followsLinks() );
 		UTEST_SKIP( "the backend does not follow the link" );
 	}
 
@@ -432,6 +449,7 @@ UTEST( Symlink, FollowedLinkKeepsItsTargetPathWhenItIsRenamed ) {
 	if ( !listener.waitForActions( efsw::Actions::Add, "before.txt", 3000 ) ) {
 		fileWatcher.removeWatch( watched );
 		removeDirectory( root );
+		ASSERT_FALSE( followsLinks() );
 		UTEST_SKIP( "the backend does not follow the link" );
 	}
 
@@ -479,6 +497,7 @@ UTEST( Symlink, FollowedLinkDirectoryChangeIsReportedUnderTheLinkName ) {
 	if ( !listener.waitForActions( efsw::Actions::Add, "created.txt", 3000 ) ) {
 		fileWatcher.removeWatch( watched );
 		removeDirectory( root );
+		ASSERT_FALSE( followsLinks() );
 		UTEST_SKIP( "the backend does not follow the link" );
 	}
 	EXPECT_TRUE( waitForAllPending( listener, watched ) );
@@ -526,6 +545,7 @@ void checkRemovedLink( bool targetRemoved, bool withParent, int* utest_result ) 
 	if ( !listener.waitForActions( efsw::Actions::Add, "before.txt", 3000 ) ) {
 		fileWatcher.removeWatch( watched );
 		removeDirectory( root );
+		ASSERT_FALSE( followsLinks() );
 		UTEST_SKIP( "the backend does not follow the link" );
 	}
 	listener.clearEvents();
