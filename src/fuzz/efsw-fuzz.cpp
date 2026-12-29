@@ -1,13 +1,10 @@
 // efsw-fuzz: a real file system fuzzer, with a replay oracle, for the events efsw delivers.
 //
-// It makes random changes to real directories watched by efsw, then applies the events it was
-// told about, in the order it was told, to a model of the watched trees. The model must end
-// equal to the real trees. A listener that can not rebuild the tree from the events was lied to:
-// an event came in an order it can not apply, named a path that did not exist, or was missing.
-//
-// This is what found most of the ordering bugs of Options::ReportCrossDirectoryMoves on the
-// polling backends: see README.md next to this file for how to run it, read its output, and
-// compare two builds.
+// It makes random changes to real directories watched by efsw, then applies the events each
+// registration was told about, in the order it was told, to that registration's own model of
+// what it covers. Each model must end equal to the real trees it covers: a listener of one
+// registration that can not keep its view from its own events was lied to. An event came in an
+// order it can not apply, named a path that did not exist, or was missing.
 //
 // Layout, in a new directory of the system's temporary directory:
 //   w0 .. w3  four recursive registrations. w0, w1 and w2 opt in to ReportCrossDirectoryMoves,
@@ -15,17 +12,33 @@
 //   out       not watched: entries moved there leave the watches, and may come back.
 //   With --nested, the root itself is also registered, not recursively, with the option: the
 //   w* directories are then nested registrations, and entries can move to and from the root.
+//   With --outer, the root is registered recursively instead, with the option: it covers w0..w3
+//   and out, each of w0..w3 is a registration nested in it, and both must keep their views.
 //
 // Each round makes 1 to --maxops random operations, each one of: create a file, make a
 // directory, rename an entry (to any directory, sometimes to a new name), remove a tree, append
-// to a file, or sleep part of a polling interval so that the operations spread over passes. It
-// then waits for the events, applies them to the model, and compares the model with the trees.
+// to a file, or sleep part of a polling interval so that the operations spread over passes. Then
+// each registration settles the round: a marker file is created in its directory and removed,
+// and the round waits for both events of every registration. efsw's backends report the events
+// of one registration in order, so by then it reported all the operations did to it: this holds
+// for them, not for any backend. Then the events are applied to the models, and each model is
+// compared with the trees.
 //
-// Checks, each reported as an error of the round:
+// A Moved event a registration receives from a path it does not cover, a move between
+// registrations, also stands for the half of the registration it left. Any other registration
+// covering only one of its paths gets its own half, as an Add or a Delete. A move may always be
+// reported as a Delete and an Add.
+//
+// Checks, each reported as an error of the round, with the registration's name:
 //   - an Add of a path the model has, a Delete or Moved from a path it lacks, a Moved onto a path
 //     it has;
-//   - a Moved between registrations that did not both opt in;
+//   - a Moved between registrations that did not both opt in, or on a polling backend, which
+//     ignores the option;
 //   - an event of one registration with a path outside it;
+//   - a registration that did not report its settle marker's Add or Delete in time, or a marker
+//     the fuzzer could not create or remove: the seed stops after that round;
+//   - an event of an unknown registration, a marker event of a registration that does not cover
+//     the marker, or a Moved from or onto a marker;
 //   - the model and the real trees differ after the round ("missing from replay": a real entry
 //     no event reported; "extra in replay": an entry the events left, which is gone).
 //
@@ -103,10 +116,13 @@ void makeDirectory( const std::string& path ) {
 	fsys::create_directory( fsys::u8path( path ), error );
 }
 
-void createFile( const std::string& path ) {
+/// @return Whether the file exists now.
+bool createFile( const std::string& path ) {
 	FILE* file = NULL;
-	if ( 0 == _wfopen_s( &file, fsys::u8path( path ).c_str(), L"ab" ) && file )
-		fclose( file );
+	if ( 0 != _wfopen_s( &file, fsys::u8path( path ).c_str(), L"ab" ) || !file )
+		return false;
+	fclose( file );
+	return true;
 }
 
 void appendToFile( const std::string& path ) {
@@ -124,10 +140,11 @@ int renamePath( const std::string& source, const std::string& destination ) {
 	return error ? -1 : 0;
 }
 
-void removeEntry( const std::string& path, bool directory ) {
+/// @return Whether the entry was removed.
+bool removeEntry( const std::string& path, bool directory ) {
 	(void)directory;
 	std::error_code error;
-	fsys::remove( fsys::u8path( path ), error );
+	return fsys::remove( fsys::u8path( path ), error ) && !error;
 }
 
 /// A new directory in the temporary directory, by its resolved path with '/', or empty.
@@ -190,8 +207,13 @@ void makeDirectory( const std::string& path ) {
 	mkdir( path.c_str(), 0755 );
 }
 
-void createFile( const std::string& path ) {
-	close( open( path.c_str(), O_CREAT | O_WRONLY, 0644 ) );
+/// @return Whether the file exists now.
+bool createFile( const std::string& path ) {
+	int fd = open( path.c_str(), O_CREAT | O_WRONLY, 0644 );
+	if ( fd < 0 )
+		return false;
+	close( fd );
+	return true;
 }
 
 void appendToFile( const std::string& path ) {
@@ -207,11 +229,9 @@ int renamePath( const std::string& source, const std::string& destination ) {
 	return rename( source.c_str(), destination.c_str() );
 }
 
-void removeEntry( const std::string& path, bool directory ) {
-	if ( directory )
-		rmdir( path.c_str() );
-	else
-		unlink( path.c_str() );
+/// @return Whether the entry was removed.
+bool removeEntry( const std::string& path, bool directory ) {
+	return 0 == ( directory ? rmdir( path.c_str() ) : unlink( path.c_str() ) );
 }
 
 /// A new directory in /tmp, by its resolved path, or empty.
@@ -312,6 +332,7 @@ void usage( const char* program ) {
 			"  --maxops N      at most N operations per round (default 8)\n"
 			"  --optall        w3 opts in to ReportCrossDirectoryMoves too\n"
 			"  --nested        also register the root, so that w0..w3 are nested registrations\n"
+			"  --outer         also register the root recursively, over w0..w3 and out\n"
 			"  --strict        do not accept the polling backends' conventions (see the source)\n"
 			"  --verbose       also print the rounds that pass\n"
 			"  --help          print this\n"
@@ -353,6 +374,7 @@ int main( int argc, char** argv ) {
 	bool optAll = false;
 	bool lenient = true;
 	bool nested = false;
+	bool outer = false;
 	bool verbose = false;
 	int positional = 0;
 	for ( int i = 1; i < argc; i++ ) {
@@ -374,6 +396,8 @@ int main( int argc, char** argv ) {
 			verbose = true;
 		} else if ( !strcmp( argv[i], "--nested" ) ) {
 			nested = true;
+		} else if ( !strcmp( argv[i], "--outer" ) ) {
+			outer = true;
 		} else if ( !strcmp( argv[i], "--optall" ) ) {
 			optAll = true;
 		} else if ( argv[i][0] != '-' && positional == 0 && parseNumber( argv[i], seedValue ) ) {
@@ -387,6 +411,12 @@ int main( int argc, char** argv ) {
 		}
 	}
 	const unsigned seed = (unsigned)seedValue;
+	if ( nested && outer ) {
+		fprintf( stderr, "%s: --nested and --outer exclude each other\n", argv[0] );
+		return 2;
+	}
+	// The root is registered: its entries are candidates of the operations.
+	const bool rooted = nested || outer;
 
 	const std::string root = makeRoot();
 	if ( root.empty() ) {
@@ -419,10 +449,10 @@ int main( int argc, char** argv ) {
 	std::map<efsw::WatchID, int> registrationOf;
 	bool opted[W + 1];
 	opted[W] = true;
-	if ( nested ) {
+	if ( rooted ) {
 		std::vector<efsw::WatcherOption> options{
 			efsw::WatcherOption( efsw::Options::ReportCrossDirectoryMoves, 1 ) };
-		efsw::WatchID topId = fileWatcher.addWatch( root, &listener, false, options );
+		efsw::WatchID topId = fileWatcher.addWatch( root, &listener, outer, options );
 		if ( topId < 0 ) {
 			fprintf( stderr, "addWatch of the root failed: %ld\n", (long)topId );
 			removeTree( root );
@@ -457,31 +487,41 @@ int main( int argc, char** argv ) {
 #endif
 	std::this_thread::sleep_for( std::chrono::milliseconds( polling ? 3 * ms : 100 ) );
 
-	// What the events say is there: absolute paths under the watched directories.
-	std::set<std::string> model;
-	auto snapshot = [&]() {
+	// What the events of each registration say is in it, against what it covers of the trees.
+	std::vector<efsw_fuzz::Registration> registrations;
+	for ( int i = 0; i < W; i++ )
+		registrations.push_back( { wroot[i], true, opted[i], "w" + std::to_string( i ) } );
+	if ( rooted )
+		registrations.push_back( { root, outer, true, "root" } );
+	const size_t R = registrations.size();
+	efsw_fuzz::Models models( registrations, lenient, polling );
+	// The file each registration settles a round with: see below. Never part of the trees.
+	const std::string marker = ".efsw-fuzz-settle";
+	auto isMarker = [&]( const std::string& path ) {
+		return efsw_fuzz::Models::isMarker( path, marker );
+	};
+	auto snapshot = [&]( size_t r ) {
 		std::set<std::string> paths;
-		for ( int i = 0; i < W; i++ ) {
+		const efsw_fuzz::Registration& registration = models.registration( r );
+		if ( registration.Recursive ) {
 			std::set<std::string> relative;
-			listTree( wroot[i], "", relative );
+			listTree( registration.Directory, "", relative );
 			for ( const std::string& path : relative )
-				paths.insert( wroot[i] + path );
+				paths.insert( registration.Directory + path );
+		} else {
+			for ( const std::string& name : names( registration.Directory ) )
+				paths.insert( registration.Directory + "/" + name );
 		}
-		if ( nested )
-			for ( const std::string& name : names( root ) )
-				paths.insert( root + "/" + name );
+		for ( auto it = paths.begin(); it != paths.end(); )
+			it = isMarker( *it ) ? paths.erase( it ) : std::next( it );
 		return paths;
 	};
-	model = snapshot();
-	// The registration a path belongs to: its w* index, W for an entry of the root, or -1.
-	auto registrationOfPath = [&]( const std::string& path ) {
-		if ( nested && path.compare( 0, root.size() + 1, root + "/" ) == 0 &&
-			 path.find( '/', root.size() + 1 ) == std::string::npos )
-			return W;
-		for ( int i = 0; i < W; i++ )
-			if ( path.compare( 0, wroot[i].size() + 1, wroot[i] + "/" ) == 0 )
-				return i;
-		return -1;
+	for ( size_t r = 0; r < R; r++ )
+		models.model( r ) = snapshot( r );
+	// The index of each registration in the models.
+	auto indexOf = [&]( efsw::WatchID id ) {
+		auto it = registrationOf.find( id );
+		return it == registrationOf.end() ? -1 : it->second;
 	};
 
 	int failures = 0;
@@ -501,7 +541,7 @@ int main( int argc, char** argv ) {
 					all.push_back( wroot[i] + path );
 			}
 			dirs.push_back( root + "/out" );
-			if ( nested ) {
+			if ( rooted ) {
 				dirs.push_back( root );
 				for ( const std::string& name : names( root ) ) {
 					if ( name == "out" || ( name.size() == 2 && name[0] == 'w' ) )
@@ -570,123 +610,94 @@ int main( int argc, char** argv ) {
 			}
 			operations.push_back( line );
 		}
-		// Waits for the events: up to two more polling passes and a margin, or for inotify's
-		// batches. Then, while events still arrive, until three polling intervals pass with none:
-		// a loaded machine can deliver held events later. Bounded, so that a backend reporting
-		// without end still ends the round.
-		const int settle = polling ? 5 * ms : 150;
-		std::this_thread::sleep_for( std::chrono::milliseconds( settle ) );
-		{
-			const int quiet = polling ? 3 * ms : 100;
-			size_t seen = 0;
-			{
-				std::lock_guard<std::mutex> lock( gMutex );
-				seen = gEvents.size();
-			}
-			for ( int waited = 0; waited < 20 * settle; waited += quiet ) {
-				std::this_thread::sleep_for( std::chrono::milliseconds( quiet ) );
-				std::lock_guard<std::mutex> lock( gMutex );
-				if ( gEvents.size() == seen )
-					break;
-				seen = gEvents.size();
-			}
-		}
+		// Settles the round: efsw's backends report the events of one registration in order, so
+		// once it reported a marker file created after the operations, and then its removal, it
+		// reported all they did to it. A registration that never reports them lost events, or
+		// stalled: the round fails, and the seed stops, as its late events could settle the next
+		// round. So does a marker the fuzzer could not create or remove, which no backend could
+		// report.
+		std::vector<std::string> errors;
 		std::vector<Event> events;
+		bool stop = false;
 		{
+			const int limit = polling ? std::max( 20000, 200 * ms ) : 20000;
+			// The registrations whose marker the file system did not create or remove: not waited.
+			std::vector<bool> failed( R, false );
+			auto settle = [&]( efsw::Action action ) {
+				std::vector<bool> seen( failed );
+				size_t pending = (size_t)std::count( seen.begin(), seen.end(), false ), scanned = 0;
+				for ( int waited = 0; pending > 0 && waited < limit; waited += 2 ) {
+					std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+					std::lock_guard<std::mutex> lock( gMutex );
+					for ( ; scanned < gEvents.size(); scanned++ ) {
+						const Event& event = gEvents[scanned];
+						const int r = indexOf( event.id );
+						if ( r >= 0 && !seen[r] && event.action == action &&
+							 join( event.dir, event.file ) ==
+								 models.registration( r ).Directory + "/" + marker ) {
+							seen[r] = true;
+							pending--;
+						}
+					}
+				}
+				for ( size_t r = 0; r < R; r++ )
+					if ( !seen[r] ) {
+						errors.push_back( std::string( "no " ) + actionName( action ) +
+										  " of the settle marker [" +
+										  models.registration( r ).Name + "]" );
+						stop = true;
+					}
+			};
+			auto operate = [&]( bool create ) {
+				for ( size_t r = 0; r < R; r++ ) {
+					const std::string path = models.registration( r ).Directory + "/" + marker;
+					if ( failed[r] || ( create ? createFile( path ) : removeEntry( path, false ) ) )
+						continue;
+					errors.push_back( std::string( "could not " ) +
+									  ( create ? "create" : "remove" ) + " the settle marker " +
+									  path + " [" + models.registration( r ).Name + "]" );
+					failed[r] = true;
+					stop = true;
+				}
+			};
+			operate( true );
+			settle( efsw::Actions::Add );
+			operate( false );
+			settle( efsw::Actions::Delete );
 			std::lock_guard<std::mutex> lock( gMutex );
 			events.swap( gEvents );
 		}
-		std::vector<std::string> errors;
-		// The conventions of the polling backends, accepted unless --strict: a directory's Delete
-		// may come before its children's, and a directory reported as Add takes in its contents
-		// silently.
-		std::set<std::string> deletedDirs, addedDirs;
-		auto under = []( const std::string& path, const std::set<std::string>& roots ) {
-			for ( const std::string& directory : roots )
-				if ( path.compare( 0, directory.size() + 1, directory + "/" ) == 0 )
-					return true;
-			return false;
+		// Absolute between registrations, relative to the directory within one.
+		auto oldPath = [&]( const Event& event ) {
+			return event.action != efsw::Actions::Moved ? std::string()
+				   : isAbsolute( event.old )			? event.old
+														: join( event.dir, event.old );
 		};
-		for ( const Event& event : events ) {
-			int registration = registrationOf.count( event.id ) ? registrationOf[event.id] : -1;
-			std::string path = join( event.dir, event.file );
-			if ( registration < 0 || registrationOfPath( path ) != registration ) {
-				errors.push_back( "event outside its registration: " + path );
+		// The registration of each event, and the marker's events, are checked before the marker's
+		// are left out of the replay.
+		for ( auto it = events.begin(); it != events.end(); ) {
+			const int r = indexOf( it->id );
+			const std::string path = join( it->dir, it->file );
+			const std::string old = oldPath( *it );
+			if ( r < 0 )
+				errors.push_back( "event of an unknown registration: " + path );
+			else if ( isMarker( path ) || ( !old.empty() && isMarker( old ) ) )
+				models.checkMarker( r, it->action, path, old, marker, errors );
+			else {
+				++it;
 				continue;
 			}
-			if ( event.action == efsw::Actions::Add ) {
-				if ( model.count( path ) )
-					errors.push_back( "Add of existing " + path );
-				model.insert( path );
-				addedDirs.insert( path );
-			} else if ( event.action == efsw::Actions::Delete ) {
-				if ( !model.count( path ) &&
-					 !( lenient && ( under( path, deletedDirs ) || under( path, addedDirs ) ) ) )
-					errors.push_back( "Delete of missing " + path );
-				deletedDirs.insert( path );
-				auto it = model.lower_bound( path );
-				while ( it != model.end() &&
-						( *it == path || it->compare( 0, path.size() + 1, path + "/" ) == 0 ) )
-					it = model.erase( it );
-			} else if ( event.action == efsw::Actions::Moved ) {
-				// Absolute between registrations, relative to the directory within one.
-				std::string old =
-					isAbsolute( event.old ) ? event.old : join( event.dir, event.old );
-				int oldRegistration = registrationOfPath( old );
-				const bool sameDirectory =
-					old.substr( 0, old.rfind( '/' ) ) == path.substr( 0, path.rfind( '/' ) );
-				if ( !efsw_fuzz::Replay::allowsMove( oldRegistration, registration, sameDirectory,
-													 opted, polling ) )
-					errors.push_back( "Moved between directories without the option: " + old +
-									  " -> " + path );
-				if ( !model.count( old ) && !( lenient && under( old, addedDirs ) ) )
-					errors.push_back( "Moved from missing " + old + " -> " + path );
-				if ( model.count( path ) )
-					errors.push_back( "Moved onto existing " + old + " -> " + path );
-				std::vector<std::string> moved;
-				auto it = model.lower_bound( old );
-				while ( it != model.end() &&
-						( *it == old || it->compare( 0, old.size() + 1, old + "/" ) == 0 ) ) {
-					moved.push_back( path + it->substr( old.size() ) );
-					it = model.erase( it );
-				}
-				if ( moved.empty() || addedDirs.count( old ) || under( old, addedDirs ) )
-					addedDirs.insert( path );
-				// Directories taken in silently below the moved one move with it.
-				{
-					std::vector<std::string> rebased;
-					for ( auto added = addedDirs.begin(); added != addedDirs.end(); ) {
-						if ( added->compare( 0, old.size() + 1, old + "/" ) == 0 ) {
-							rebased.push_back( path + added->substr( old.size() ) );
-							added = addedDirs.erase( added );
-						} else {
-							++added;
-						}
-					}
-					addedDirs.insert( rebased.begin(), rebased.end() );
-				}
-				if ( std::find( moved.begin(), moved.end(), path ) == moved.end() )
-					moved.push_back( path );
-				for ( const std::string& entry : moved )
-					if ( registrationOfPath( entry ) >= 0 )
-						model.insert( entry );
-				// Moved in from the root, which is not watched recursively: its contents were
-				// not reported.
-				if ( oldRegistration == W )
-					addedDirs.insert( path );
-			}
+			it = events.erase( it );
 		}
-		std::set<std::string> real = snapshot();
-		for ( const std::string& path : real )
-			if ( !model.count( path ) ) {
-				if ( lenient && under( path, addedDirs ) )
-					model.insert( path );
-				else
-					errors.push_back( "missing from replay: " + path );
-			}
-		for ( const std::string& path : model )
-			if ( !real.count( path ) )
-				errors.push_back( "extra in replay: " + path );
+		models.beginRound();
+		for ( const Event& event : events )
+			models.apply( indexOf( event.id ), event.action, join( event.dir, event.file ),
+						  oldPath( event ), errors );
+		std::vector<std::set<std::string>> real( R );
+		for ( size_t r = 0; r < R; r++ ) {
+			real[r] = snapshot( r );
+			models.compare( r, real[r], errors );
+		}
 		if ( verbose && errors.empty() ) {
 			printf( "--- seed %u round %d ok\n", seed, round );
 			printRound( operations, events, registrationOf, false );
@@ -700,8 +711,9 @@ int main( int argc, char** argv ) {
 				printf( "  %s\n", error.c_str() );
 			fflush( stdout );
 			// Resynchronized: the next round starts from the real trees.
-			model = real;
-			if ( failures >= 3 )
+			for ( size_t r = 0; r < R; r++ )
+				models.model( r ) = real[r];
+			if ( failures >= 3 || stop )
 				break;
 		}
 	}
