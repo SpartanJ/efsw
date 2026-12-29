@@ -83,9 +83,14 @@ as a `Delete` or an `Add`. A move reported as a `Delete` and an `Add` is always 
 
 A round ends when every registration has settled: a marker file, `.efsw-fuzz-settle`, is created
 in each registration's directory and then removed, and the fuzzer waits for both events of each.
-The events of one registration keep their order, so by then each has reported everything the
-round's operations did to it, however loaded the machine is. Marker events are not part of the
-models.
+This relies on efsw's backends reporting the events of one registration in the order they read
+them, so that a registration reporting its marker has reported what came before it. That holds
+for the backends as they are, not for any backend one could write: a backend that reordered a
+registration's events could pass the settling and still have events of the round pending. Marker
+events are not part of the models, but each is checked: it must be of a registration the fuzzer
+knows, an Add, a Delete or a Modified, and of a marker the registration covers. If a registration
+doesn't report its marker in time, or the fuzzer can't create or remove one, the seed stops after
+that round, as late events could otherwise settle the next round.
 
 It exits with 0 if no round failed, 1 if one did, and 2 on a usage or setup error. The last
 line is always:
@@ -152,6 +157,10 @@ The `(0)` after a rename is its return value. The errors:
 | `Moved between directories without the option` | A Moved between two directories, in one registration or two, that didn't both opt in to `ReportCrossDirectoryMoves`. |
 | `event outside its registration` | An event whose path is outside the registration that reported it. |
 | `no Add of the settle marker`, `no Delete of the settle marker` | A registration didn't report its marker within 20 seconds, or 200 polling intervals if longer: it lost the event, or stalled. |
+| `could not create the settle marker P`, `could not remove the settle marker P` | The file system refused to create or remove the marker: not a backend error. The seed stops. |
+| `settle marker outside its registration: P` | A marker event of a registration that doesn't cover the marker, such as another registration's. |
+| `Moved of a settle marker O -> P` | A Moved from or onto a marker, which is only ever created and removed. |
+| `event of an unknown registration: P` | An event, marker or not, with a watch ID the fuzzer didn't register. |
 | `missing from replay: P` | A real entry no event reported. |
 | `extra in replay: P` | An entry the events left that is gone. |
 

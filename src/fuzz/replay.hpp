@@ -85,6 +85,32 @@ class Models {
 
 	std::set<std::string>& model( size_t index ) { return mModels[index]; }
 
+	/// Whether the path names a settle marker: a file of that name, in any directory.
+	static bool isMarker( const std::string& path, const std::string& marker ) {
+		return path.size() > marker.size() + 1 &&
+			   path.compare( path.size() - marker.size() - 1, std::string::npos, "/" + marker ) ==
+				   0;
+	}
+
+	/// Checks an event of a registration that names a settle marker. The markers are not part of
+	/// the models: one is created and removed in each registration's directory, and never moved.
+	/// So the event must be an Add, a Delete or a Modified of a marker the registration covers.
+	/// A Moved event's old path is absolute.
+	void checkMarker( size_t index, efsw::Action action, const std::string& path,
+					  const std::string& old, const std::string& marker,
+					  std::vector<std::string>& errors ) const {
+		const std::string tag = " [" + mRegistrations[index].Name + "]";
+		if ( action == efsw::Actions::Moved ) {
+			errors.push_back( "Moved of a settle marker " + old + " -> " + path + tag );
+			return;
+		}
+		bool created = false;
+		for ( const Registration& registration : mRegistrations )
+			created = created || path == registration.Directory + "/" + marker;
+		if ( !created || !covers( index, path ) )
+			errors.push_back( "settle marker outside its registration: " + path + tag );
+	}
+
 	/// Starts a round: the conventions of the polling backends are accepted within one.
 	void beginRound() {
 		for ( size_t i = 0; i < size(); i++ ) {
