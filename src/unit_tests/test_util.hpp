@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <efsw/efsw.hpp>
+#include <efsw/base.hpp>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>

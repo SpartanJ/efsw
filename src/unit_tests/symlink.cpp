@@ -23,6 +23,9 @@ static bool symlinkUnavailable( const std::filesystem::filesystem_error& error )
 // The backends that follow links: where they do, a link not followed fails a test. On Windows
 // no backend follows them: the generic watcher sees no link there.
 static bool followsLinks() {
+#ifndef EFSW_PLATFORM
+#error "followsLinks() needs efsw/base.hpp for EFSW_PLATFORM"
+#endif
 #if EFSW_PLATFORM == EFSW_PLATFORM_INOTIFY || EFSW_PLATFORM == EFSW_PLATFORM_KQUEUE
 	return true;
 #elif EFSW_PLATFORM == EFSW_PLATFORM_WIN32
