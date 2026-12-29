@@ -109,15 +109,10 @@ void WatcherKqueue::addAll() {
 		return;
 	}
 
-	mDirSnap.setDirectoryInfo( Directory );
-	mDirSnap.scan();
-	struct stat directoryInfo;
-	if ( fstat( fd, &directoryInfo ) == 0 )
-		mDirectoryIdentity = FileIdentity( directoryInfo.st_dev, directoryInfo.st_ino );
-
 	mChangeList.resize( KEVENT_RESERVE_VALUE );
 
-	// Creates the kevent for the folder
+	// Creates the kevent for the folder, before listing it: a change after the listing, but
+	// before the kevent, would never be reported.
 	EV_SET( &mChangeList[0], fd, EVFILT_VNODE, EV_ADD | EV_ENABLE | EV_ONESHOT,
 			NOTE_DELETE | NOTE_EXTEND | NOTE_WRITE | NOTE_ATTRIB | NOTE_RENAME, 0, 0 );
 
@@ -126,8 +121,16 @@ void WatcherKqueue::addAll() {
 
 	mWatcher->addFD();
 
-	// Get the files and directories from the directory
-	FileInfoList files = FileSystem::filesInfoFromPath( Directory );
+	mDirSnap.setDirectoryInfo( Directory );
+	mDirSnap.scan();
+	struct stat directoryInfo;
+	if ( fstat( fd, &directoryInfo ) == 0 )
+		mDirectoryIdentity = FileIdentity( directoryInfo.st_dev, directoryInfo.st_ino );
+	mWatcher->directoryListed( Directory );
+
+	// The entries of the snapshot: those a listing of its own found, but the snapshot did not,
+	// would be watched and reported now, and again by the scan that finds them.
+	const FileInfoList files = mDirSnap.Files;
 
 	for ( const auto& fi : files ) {
 		if ( fi.isRegularFile() ) {
@@ -310,8 +313,12 @@ void WatcherKqueue::rescan() {
 	efDEBUG( "rescan(): Rescanning: %s\n", Directory.c_str() );
 
 	if ( !FileSystem::isDirectory( Directory ) ) {
+		// Gone from its path: renamed with a directory above it, whose scan comes later and
+		// moves this watch, or deleted. What changed in it is scanned at its new path then.
+		mRescanAtNewPath = true;
 		return;
 	}
+	mRescanAtNewPath = false;
 
 	DirectorySnapshotDiff Diff = mDirSnap.scan();
 
@@ -350,6 +357,10 @@ void WatcherKqueue::rescan() {
 		}
 
 		DiffIterator( FilesModified ) {
+			// Replaced at its name by another file, the descriptor follows the new one: the old
+			// one's events, as its Delete where it went, are not the name's.
+			if ( !refreshFile( *it ) )
+				mFilesNeedReopen = true;
 			handleAction( ( *it ).Filepath, Actions::Modified, "", *it );
 		}
 
@@ -391,10 +402,16 @@ void WatcherKqueue::rescan() {
 		DiffIterator( DirsDeleted ) {
 			handleFolderAction( ( *it ).Filepath, Actions::Delete, "", *it );
 
-			Watcher* watch = findWatcher( ( *it ).Filepath );
+			Watcher* watch = findEntryWatcher( ( *it ).Filepath );
 
 			if ( NULL != watch ) {
+				const bool followed = mFollowedLinks.count( watch->ID ) > 0;
+				const std::string target( watch->Directory );
 				removeWatch( watch->ID );
+				// Another link of the registration to the same target, renamed from this one or
+				// not, was not followed while this one watched it: it is now.
+				if ( followed )
+					root()->followLinksTo( target );
 			}
 		}
 
@@ -442,8 +459,13 @@ void WatcherKqueue::handleFolderAction( std::string filename, efsw::Action actio
 
 void WatcherKqueue::sendDirChanged() {
 	// Reported by the parent like its other entries, with the registration's ID.
-	if ( NULL != mParent )
-		mParent->handleFolderAction( Directory, Actions::Modified, "", mDirSnap.DirectoryInfo );
+	if ( NULL == mParent )
+		return;
+	// A followed link's watch watches its target: the parent's entry is the link.
+	auto link = mParent->mFollowedLinks.find( ID );
+	mParent->handleFolderAction(
+		link != mParent->mFollowedLinks.end() ? mParent->Directory + link->second : Directory,
+		Actions::Modified, "", mDirSnap.DirectoryInfo );
 }
 
 void WatcherKqueue::watch() {
@@ -564,6 +586,12 @@ void WatcherKqueue::moveDirectory( std::string oldPath, std::string newPath,
 	std::string opath2( oldPath );
 	FileSystem::dirAddSlashAtEnd( opath2 );
 
+	// A followed link renamed: its watch keeps the target's path, under the link's new name.
+	if ( NULL == findWatcher( opath2 ) && !mFollowedLinks.empty() ) {
+		if ( Watcher* link = findEntryWatcher( oldPath ) )
+			mFollowedLinks[link->ID] = FileSystem::fileNameFromPath( newPath );
+	}
+
 	Watcher* watch = findWatcher( opath2 );
 
 	if ( NULL != watch ) {
@@ -598,6 +626,9 @@ void WatcherKqueue::moveDirectory( std::string oldPath, std::string newPath,
 			qsort( &wkq->mChangeList[1], wkq->mChangeListCount, sizeof( KEvent ), comparator );
 
 			for ( auto& childPair : wkq->mWatches ) {
+				// A followed link's watch keeps its target's path.
+				if ( wkq->mFollowedLinks.count( childPair.first ) )
+					continue;
 				std::string childFolderName =
 					FileSystem::fileNameFromPath( childPair.second->Directory );
 				std::string childNewPath = curNPath + childFolderName;
@@ -610,6 +641,19 @@ void WatcherKqueue::moveDirectory( std::string oldPath, std::string newPath,
 	if ( emitEvents ) {
 		handleFolderAction( newPath, efsw::Actions::Moved, oldPath, fileInfo );
 	}
+
+	// After the move is reported, the changes its watches could not scan at their old paths.
+	if ( WatcherKqueue* moved = dynamic_cast<WatcherKqueue*>( watch ) )
+		moved->rescanAtNewPaths();
+}
+
+void WatcherKqueue::rescanAtNewPaths() {
+	if ( mRescanAtNewPath )
+		rescan();
+	// Parents first: a rescan can add and remove the watches below it.
+	for ( auto& child : mWatches )
+		if ( WatcherKqueue* watch = dynamic_cast<WatcherKqueue*>( child.second ) )
+			watch->rescanAtNewPaths();
 }
 
 WatchID WatcherKqueue::addWatch( const std::string& directory, FileWatchListener* watcher,
@@ -677,6 +721,10 @@ WatchID WatcherKqueue::addWatch( const std::string& directory, FileWatchListener
 		addGenericWatch( dir, watcher, recursive );
 	}
 
+	// Watched at the target's path, which is not below the link's: found by the link's name.
+	if ( "" != link )
+		mFollowedLinks[mLastWatchID] = FileSystem::fileNameFromPath( directory );
+
 	return mLastWatchID;
 }
 
@@ -701,8 +749,42 @@ void WatcherKqueue::removeWatch( WatchID watchid ) {
 	Watcher* watch = iter->second;
 
 	mWatches.erase( iter );
+	if ( !mFollowedLinks.empty() )
+		mFollowedLinks.erase( watchid );
 
 	efSAFE_DELETE( watch );
+}
+
+void WatcherKqueue::followLinksTo( const std::string& target ) {
+	for ( const FileInfo& entry : mDirSnap.Files ) {
+		if ( !entry.isDirectory() || NULL != findEntryWatcher( entry.Filepath ) )
+			continue;
+		std::string curPath;
+		std::string link( FileSystem::getLinkRealPath( entry.Filepath, curPath ) );
+		if ( link.empty() )
+			continue;
+		FileSystem::dirAddSlashAtEnd( link );
+		if ( link == target )
+			addWatch( entry.Filepath, Listener, Recursive, this );
+	}
+	for ( const auto& child : mWatches )
+		if ( WatcherKqueue* watch = dynamic_cast<WatcherKqueue*>( child.second ) )
+			watch->followLinksTo( target );
+}
+
+Watcher* WatcherKqueue::findEntryWatcher( const std::string& path ) {
+	if ( Watcher* watch = findWatcher( path ) )
+		return watch;
+	if ( mFollowedLinks.empty() )
+		return NULL;
+	const std::string name( FileSystem::fileNameFromPath( path ) );
+	for ( const auto& link : mFollowedLinks ) {
+		if ( link.second == name ) {
+			WatchMap::iterator watch = mWatches.find( link.first );
+			return watch != mWatches.end() ? watch->second : NULL;
+		}
+	}
+	return NULL;
 }
 
 bool WatcherKqueue::pathInWatches( const std::string& path ) {
