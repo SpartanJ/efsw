@@ -108,3 +108,62 @@ UTEST( FuzzReplay, AMovedFromAPathTheRegistrationLacksFails ) {
 	ASSERT_EQ( errors.size(), (size_t)1 );
 	EXPECT_STREQ( errors[0].c_str(), "Moved from missing /r/w0/a -> /r/w0/b [w0]" );
 }
+
+// The settle markers are left out of the models, but their events are checked: each must be an
+// Add, a Delete or a Modified of a marker the registration covers.
+UTEST( FuzzReplay, SettleMarkerEventsMustBeOfAMarkerTheRegistrationCovers ) {
+	const std::string marker = ".efsw-fuzz-settle";
+	efsw_fuzz::Models models( fourRegistrations( true ), true, false );
+	std::vector<std::string> errors;
+	models.checkMarker( 0, efsw::Actions::Add, "/r/w0/" + marker, "", marker, errors );
+	models.checkMarker( 0, efsw::Actions::Modified, "/r/w0/" + marker, "", marker, errors );
+	models.checkMarker( 2, efsw::Actions::Delete, "/r/w1/" + marker, "", marker, errors );
+	models.checkMarker( 2, efsw::Actions::Add, "/r/" + marker, "", marker, errors );
+	EXPECT_TRUE( errors.empty() );
+	models.checkMarker( 1, efsw::Actions::Add, "/r/w0/" + marker, "", marker, errors );
+	models.checkMarker( 0, efsw::Actions::Delete, "/r/w0/d/" + marker, "", marker, errors );
+	ASSERT_EQ( errors.size(), (size_t)2 );
+	const std::string expected0 =
+		"settle marker outside its registration: /r/w0/" + marker + " [w1]";
+	EXPECT_STREQ( errors[0].c_str(), expected0.c_str() );
+	const std::string expected1 =
+		"settle marker outside its registration: /r/w0/d/" + marker + " [w0]";
+	EXPECT_STREQ( errors[1].c_str(), expected1.c_str() );
+}
+
+// A registration not recursive covers only the marker in its own directory.
+UTEST( FuzzReplay, ARegistrationNotRecursiveCoversOnlyItsOwnSettleMarker ) {
+	const std::string marker = ".efsw-fuzz-settle";
+	efsw_fuzz::Models models( { { "/r/w0", true, true, "w0" }, { "/r", false, true, "root" } },
+							  true, false );
+	std::vector<std::string> errors;
+	models.checkMarker( 1, efsw::Actions::Add, "/r/" + marker, "", marker, errors );
+	EXPECT_TRUE( errors.empty() );
+	models.checkMarker( 1, efsw::Actions::Add, "/r/w0/" + marker, "", marker, errors );
+	ASSERT_EQ( errors.size(), (size_t)1 );
+	const std::string expected0 =
+		"settle marker outside its registration: /r/w0/" + marker + " [root]";
+	EXPECT_STREQ( errors[0].c_str(), expected0.c_str() );
+}
+
+// Markers are never moved: a Moved from or onto one is wrong, even within its registration.
+UTEST( FuzzReplay, AMovedOfASettleMarkerFails ) {
+	const std::string marker = ".efsw-fuzz-settle";
+	efsw_fuzz::Models models( fourRegistrations( false ), true, false );
+	std::vector<std::string> errors;
+	models.checkMarker( 0, efsw::Actions::Moved, "/r/w0/x", "/r/w0/" + marker, marker, errors );
+	models.checkMarker( 0, efsw::Actions::Moved, "/r/w0/" + marker, "/r/w0/x", marker, errors );
+	ASSERT_EQ( errors.size(), (size_t)2 );
+	const std::string expected0 = "Moved of a settle marker /r/w0/" + marker + " -> /r/w0/x [w0]";
+	EXPECT_STREQ( errors[0].c_str(), expected0.c_str() );
+	const std::string expected1 = "Moved of a settle marker /r/w0/x -> /r/w0/" + marker + " [w0]";
+	EXPECT_STREQ( errors[1].c_str(), expected1.c_str() );
+}
+
+UTEST( FuzzReplay, OnlyAFileNamedLikeTheMarkerIsOne ) {
+	const std::string marker = ".efsw-fuzz-settle";
+	EXPECT_TRUE( efsw_fuzz::Models::isMarker( "/r/" + marker, marker ) );
+	EXPECT_FALSE( efsw_fuzz::Models::isMarker( "/r/x" + marker, marker ) );
+	EXPECT_FALSE( efsw_fuzz::Models::isMarker( "/r/" + marker + "x", marker ) );
+	EXPECT_FALSE( efsw_fuzz::Models::isMarker( marker, marker ) );
+}
