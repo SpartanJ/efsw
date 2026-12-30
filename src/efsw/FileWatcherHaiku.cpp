@@ -6,11 +6,11 @@
 #include <Handler.h>
 #include <Looper.h>
 #include <Message.h>
-#include <Messenger.h>
 #include <NodeMonitor.h>
 #include <OS.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <dirent.h>
@@ -46,36 +46,16 @@ struct FileWatcherHaiku::Message {
 };
 
 struct FileWatcherHaiku::Monitor {
-	enum { MarkMessage = 0x6566736d };
+	/// The codes of what is written to the port besides the messages of the kernel.
+	enum { MarkCode = 0x6566736d, StopCode = 0x65667371 };
 
-	/// Queues the messages of the nodes, and those of the volumes that arrive to other handlers.
-	struct Looper : public BLooper {
-		Monitor& Queue;
-
-		// A large port: the kernel does not wait for room in it, nor tells what it drops.
-		Looper( Monitor& queue ) :
-			BLooper( "efsw node monitor", B_DISPLAY_PRIORITY, 4096 ), Queue( queue ) {}
-
-		void MessageReceived( BMessage* message ) override {
-			if ( !Queue.receive( message ) )
-				BLooper::MessageReceived( message );
-		}
-	};
-
+	/// Never runs: it only has the port where the kernel writes, which our thread reads. Running,
+	/// it would let the messages sent by its own team overtake the ones waiting in the port.
+	BLooper* Target;
+	port_id Port;
+	std::unique_ptr<Thread> Reader;
 	/// A volume is only released with everything else its target watches, so each has its own.
-	struct VolumeHandler : public BHandler {
-		Monitor& Queue;
-
-		VolumeHandler( Monitor& queue ) : BHandler( "efsw volume monitor" ), Queue( queue ) {}
-
-		void MessageReceived( BMessage* message ) override {
-			if ( !Queue.receive( message ) )
-				BHandler::MessageReceived( message );
-		}
-	};
-
-	Looper* Target;
-	std::map<Uint64, VolumeHandler*> Volumes;
+	std::map<Uint64, BHandler*> Volumes;
 	std::mutex Lock;
 	std::condition_variable Arrived;
 	std::deque<Message> Messages;
@@ -85,24 +65,81 @@ struct FileWatcherHaiku::Monitor {
 	Message LastEntryMessage;
 	bool Stopped;
 
-	Monitor() : Target( NULL ), LastEntryMessage(), Stopped( false ) {
-		Target = new Looper( *this );
-		if ( Target->Run() < 0 ) {
-			Target->Lock();
-			Target->Quit();
-			Target = NULL;
+	Monitor() : Target( NULL ), Port( -1 ), LastEntryMessage(), Stopped( false ) {
+		// A looper names its port after itself, and that is the only way to it: the name must be
+		// unique in the system.
+		static std::atomic<unsigned int> count( 0 );
+		thread_info thread;
+		get_thread_info( find_thread( NULL ), &thread );
+		const std::string name( "efsw monitor " + std::to_string( thread.team ) + "/" +
+								std::to_string( ++count ) );
+		// A large port: the kernel does not wait for room in it, nor tells what it drops.
+		Target = new BLooper( name.c_str(), B_NORMAL_PRIORITY, 4096 );
+		// Locked by its creator until it runs.
+		Target->Unlock();
+		Port = find_port( name.c_str() );
+		if ( Port >= 0 ) {
+			Reader.reset( new Thread( [this] { read(); } ) );
+			Reader->launch();
 		}
 	}
 
 	~Monitor() {
-		if ( NULL == Target )
-			return;
 		while ( !Volumes.empty() )
 			unwatchVolume( Volumes.begin()->first );
 		stop_watching( Target );
+		if ( Reader ) {
+			write( StopCode, NULL, 0 );
+			Reader.reset();
+		}
 		Target->Lock();
-		// Deletes it, once it finished with its message.
+		// Deletes it.
 		Target->Quit();
+	}
+
+	/// Waits while the port is full.
+	bool write( int32 code, const void* data, size_t size ) {
+		status_t status;
+		do {
+			status = write_port( Port, code, data, size );
+		} while ( status == B_INTERRUPTED );
+		return status == B_OK;
+	}
+
+	/// The reader thread. Quick, so that the port does not fill up.
+	void read() {
+		set_thread_priority( find_thread( NULL ), B_DISPLAY_PRIORITY );
+		std::vector<char> buffer;
+		for ( ;; ) {
+			const ssize_t size = port_buffer_size( Port );
+			if ( size == B_INTERRUPTED )
+				continue;
+			if ( size < 0 )
+				return;
+			buffer.resize( static_cast<size_t>( size ) + 1 );
+			int32 code = 0;
+			ssize_t read;
+			do {
+				read = read_port( Port, &code, buffer.data(), static_cast<size_t>( size ) );
+			} while ( read == B_INTERRUPTED );
+			if ( read < 0 || code == StopCode )
+				return;
+			if ( code == MarkCode ) {
+				Message message = Message();
+				message.What = Message::Mark;
+				memcpy( &message.Number, buffer.data(), sizeof( message.Number ) );
+				push( std::move( message ) );
+				continue;
+			}
+			BMessage native;
+			// Deprecated for one that takes the size, which older releases do not have.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+			const status_t status = native.Unflatten( buffer.data() );
+#pragma GCC diagnostic pop
+			if ( status == B_OK )
+				receive( native );
+		}
 	}
 
 	static FileIdentity identity( dev_t device, ino_t node ) {
@@ -158,55 +195,42 @@ struct FileWatcherHaiku::Monitor {
 		Arrived.notify_all();
 	}
 
-	bool receive( BMessage* native ) {
+	void receive( const BMessage& native ) {
+		if ( native.what != B_NODE_MONITOR )
+			return;
 		Message message = Message();
-		if ( native->what == MarkMessage ) {
-			message.What = Message::Mark;
-			message.Number = static_cast<unsigned int>( native->GetInt32( "number", 0 ) );
-			push( std::move( message ) );
-			return true;
-		}
-		if ( native->what != B_NODE_MONITOR )
-			return false;
-
-		const dev_t device = native->GetInt32( "device", -1 );
+		const dev_t device = native.GetInt32( "device", -1 );
 		message.Node =
-			identity( native->GetInt32( "node device", device ), native->GetInt64( "node", -1 ) );
-		message.Name = native->GetString( "name", "" );
-		switch ( native->GetInt32( "opcode", 0 ) ) {
+			identity( native.GetInt32( "node device", device ), native.GetInt64( "node", -1 ) );
+		message.Name = native.GetString( "name", "" );
+		switch ( native.GetInt32( "opcode", 0 ) ) {
 			case B_ENTRY_CREATED:
 			case B_ENTRY_REMOVED:
-				message.What = native->GetInt32( "opcode", 0 ) == B_ENTRY_CREATED
-								   ? Message::Created
-								   : Message::Removed;
-				message.From = identity( device, native->GetInt64( "directory", -1 ) );
+				message.What = native.GetInt32( "opcode", 0 ) == B_ENTRY_CREATED ? Message::Created
+																				 : Message::Removed;
+				message.From = identity( device, native.GetInt64( "directory", -1 ) );
 				break;
 			case B_ENTRY_MOVED:
 				message.What = Message::Moved;
-				message.From = identity( device, native->GetInt64( "from directory", -1 ) );
-				message.To = identity( device, native->GetInt64( "to directory", -1 ) );
-				message.FromName = native->GetString( "from name", "" );
+				message.From = identity( device, native.GetInt64( "from directory", -1 ) );
+				message.To = identity( device, native.GetInt64( "to directory", -1 ) );
+				message.FromName = native.GetString( "from name", "" );
 				break;
 			case B_STAT_CHANGED:
 				// Only what a write changes: not the permissions, nor the time of access.
-				if ( !( native->GetInt32( "fields", 0 ) &
+				if ( !( native.GetInt32( "fields", 0 ) &
 						( B_STAT_SIZE | B_STAT_MODIFICATION_TIME | B_STAT_INTERIM_UPDATE ) ) )
-					return true;
+					return;
 				message.What = Message::Changed;
 				break;
 			default:
-				return true;
+				return;
 		}
 		push( std::move( message ) );
-		return true;
 	}
 
 	/// Queues a mark behind every message sent so far.
-	void mark( unsigned int number ) {
-		BMessage message( MarkMessage );
-		message.AddInt32( "number", static_cast<int32>( number ) );
-		BMessenger( Target ).SendMessage( &message );
-	}
+	bool mark( unsigned int number ) { return write( MarkCode, &number, sizeof( number ) ); }
 
 	/// Retries once with the largest limit of monitors allowed, when they run out.
 	template <typename Watch> static status_t withinLimit( Watch watch ) {
@@ -239,7 +263,7 @@ struct FileWatcherHaiku::Monitor {
 	}
 
 	bool watchVolume( Uint64 device ) {
-		VolumeHandler* handler = new VolumeHandler( *this );
+		BHandler* handler = new BHandler( "efsw volume monitor" );
 		Target->Lock();
 		Target->AddHandler( handler );
 		Target->Unlock();
@@ -254,7 +278,7 @@ struct FileWatcherHaiku::Monitor {
 	}
 
 	void unwatchVolume( Uint64 device ) {
-		VolumeHandler* handler = Volumes[device];
+		BHandler* handler = Volumes[device];
 		Volumes.erase( device );
 		stop_watching( handler, Target );
 		Target->Lock();
@@ -288,7 +312,7 @@ FileWatcherHaiku::FileWatcherHaiku( FileWatcher* parent ) :
 	mLastWatchID( 0 ),
 	mLastMark( 0 ),
 	mCurrentMark( 0 ) {
-	mInitOK = NULL != mMonitor->Target;
+	mInitOK = mMonitor->Port >= 0;
 }
 
 FileWatcherHaiku::~FileWatcherHaiku() {
@@ -341,7 +365,10 @@ WatchID FileWatcherHaiku::addWatch( const std::string& directory, FileWatchListe
 	registration->Since = ++mLastMark;
 	mRegistrations[registration->ID] = registration;
 	// Messages about the same directory may be queued since another registration had it.
-	mMonitor->mark( registration->Since );
+	if ( !mMonitor->mark( registration->Since ) ) {
+		removeRegistration( registration );
+		return Errors::Log::createLastError( Errors::WatcherFailed, dir );
+	}
 
 	registration->Root = cover( registration.get(), info.identity(), NULL, "", dir );
 	auto missed = std::find( mMissed.begin(), mMissed.end(), registration );

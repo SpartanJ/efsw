@@ -19,7 +19,7 @@ namespace efsw {
 /// Implementation for Haiku based on its node monitor.
 ///
 /// Every covered directory has a node monitor, and every volume holding one a monitor of the stat
-/// changes of its files. A looper only queues their messages; the event thread replays them, in
+/// changes of its files. A thread only queues their messages; the event thread replays them, in
 /// order, over a tree of the covered directories of each registration.
 ///
 /// The messages identify directories and files by node, and a move is a single message. So
@@ -114,7 +114,7 @@ class FileWatcherHaiku : public FileWatcherImpl {
 		std::string OldFilename;
 	};
 
-	/// The looper, its handlers, and the queue they fill. Hides Haiku's headers.
+	/// The port of the node monitor, and the queue it is read into. Hides Haiku's headers.
 	struct Monitor;
 	struct Message;
 

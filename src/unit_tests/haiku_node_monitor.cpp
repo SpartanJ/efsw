@@ -149,20 +149,38 @@ UTEST( HaikuNodeMonitor, DirectoryMovedIntoOneListedBelowIt ) {
 }
 
 // A registration only receives what happens after it was made, whatever is queued for another
-// one that watched its directory before.
+// one that watched its directory before. The thread that reads the messages is suspended, so that
+// they are still in its port when the registration is made. This is about entries only: the system
+// itself can send the changes of a file's stat later.
 UTEST( HaikuNodeMonitor, NewRegistrationIgnoresOlderChanges ) {
 	if ( useGeneric )
 		return;
 	QueuedChanges changes;
 	ASSERT_GT( changes.Id, 0 );
-	ASSERT_TRUE( createFile( changes.Root + "/older", "x" ) );
+	// Before watch(), the only thread besides this one.
+	std::vector<thread_id> threads;
+	thread_info info;
+	int32 cookie = 0;
+	while ( get_next_thread_info( B_CURRENT_TEAM, &cookie, &info ) == B_OK )
+		if ( info.thread != find_thread( NULL ) )
+			threads.push_back( info.thread );
+	ASSERT_EQ( 1u, threads.size() );
+	ASSERT_EQ( B_OK, suspend_thread( threads[0] ) );
+	do {
+		snooze( 1000 );
+		get_thread_info( threads[0], &info );
+	} while ( info.state != B_THREAD_SUSPENDED );
+	bool created = true;
+	for ( const char* name : { "/first", "/second", "/older" } )
+		created = createFile( changes.Root + name, "x" ) && created;
 	changes.Watcher.removeWatch( changes.Id );
 	changes.Id = changes.Watcher.addWatch( changes.Root, &changes.Listener, true );
+	resume_thread( threads[0] );
+	EXPECT_TRUE( created );
 	ASSERT_GT( changes.Id, 0 );
 	changes.Watcher.watch();
 	EXPECT_TRUE( waitForPending( changes.Listener, changes.Root ) );
 	EXPECT_EQ( -1, changes.Listener.indexOf( efsw::Actions::Add, "older" ) );
-	EXPECT_EQ( -1, changes.Listener.indexOf( efsw::Actions::Modified, "older" ) );
 }
 
 // Each monitored directory of a move gets a copy of its message, and so does the entry.
