@@ -142,6 +142,17 @@ class FileWatcherInotify : public FileWatcherImpl {
 	/// registration, now lives below newPath. mWatchesLock must be held.
 	void renameWatchedDirectoriesLocked( const std::string& oldPath, const std::string& newPath );
 
+	/// The directory of a root was moved. inotify does not tell where: it is looked for next to
+	/// its old path, and where a watch saw a directory arrive last. If it is not there, the
+	/// registration ends, and so do the ones inside it, and their listeners are told.
+	void rootMoved( WatcherInotify* root );
+
+	/// @return The path of a root whose directory is not at its own anymore, or an empty string.
+	std::string findMovedRoot( const WatcherInotify* root );
+
+	/// The path of the last directory that arrived in a watched one. Only used by the event thread.
+	std::string mLastArrival;
+
 	/// Installs recursive coverage of a directory that arrived in a watched one.
 	/// @param arrived The directory's name in watch, when an event reported it: if it no longer
 	/// exists, it is kept pending until its parent is relocated.
