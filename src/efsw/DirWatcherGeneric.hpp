@@ -17,6 +17,9 @@ class DirWatcherGeneric {
 	DirectorySnapshot DirSnap;
 	DirWatchMap Directories;
 	bool Recursive;
+	/// Watches the target of a followed symbolic link, at the target's path: renaming the
+	/// directories above the link does not change it.
+	bool FollowedLink{ false };
 
 	DirWatcherGeneric( DirWatcherGeneric* parent, WatcherGeneric* ws, const std::string& directory,
 					   bool recursive, bool reportNewFiles = false );
@@ -43,11 +46,23 @@ class DirWatcherGeneric {
   protected:
 	bool Deleted;
 
-	DirWatcherGeneric* createDirectory( const FileInfo& arrival );
+	/// Watches a directory that arrived. Its Add is reported unless reportArrival is false: a
+	/// directory renamed before it was watched, which the rename reports.
+	DirWatcherGeneric* createDirectory( const FileInfo& arrival, bool reportArrival = true );
 
 	void removeDirectory( std::string dir );
 
-	void moveDirectory( std::string oldDir, std::string newDir );
+	/// A link of this tree to the directory the watcher of a removed link watches, without a
+	/// watcher of its own, takes the watcher over: the target stays watched through it.
+	/// @return Whether one did.
+	bool adoptLink( DirWatcherGeneric* link, const std::string& target );
+
+	/// A followed link gone, taken by another link to its target or deleted when its target is
+	/// intact. False when its target is gone too, with the link's watcher left to the caller.
+	bool keepLinkTarget( DirWatcherGeneric* link );
+
+	/// @return Whether the directory had a watcher, now at its new name.
+	bool moveDirectory( std::string oldDir, std::string newDir );
 
 
 	void handleAction( const std::string& filename, unsigned long action,

@@ -5,8 +5,8 @@ newoption { trigger = "address-sanitizer", description ="Compile with AddressSan
 newoption { trigger = "force-kqueue", description ="Force Kqueue in macOS." }
 
 efsw_major_version	= "1"
-efsw_minor_version	= "7"
-efsw_patch_version	= "5"
+efsw_minor_version	= "8"
+efsw_patch_version	= "0"
 efsw_version		= efsw_major_version .. "." .. efsw_minor_version .. "." .. efsw_patch_version
 
 function string.starts(String,Start)
@@ -56,6 +56,10 @@ function conf_links()
 
 	if os.is("macosx") then
 		links { "CoreFoundation.framework", "CoreServices.framework" }
+	end
+
+	if os.is("haiku") then
+		links { "be" }
 	end
 end
 
@@ -214,6 +218,39 @@ solution "efsw"
 			defines { "NDEBUG" }
 			flags { "Optimize", "Symbols" }
 			targetname "efsw-unit_tests-reldbginfo"
+			conf_warnings()
+
+	-- The file system fuzzer. See src/fuzz/README.md.
+	project "efsw-fuzz"
+		kind "ConsoleApp"
+		language "C++"
+		links { "efsw-static-lib" }
+		files { "src/fuzz/*.cpp" }
+		includedirs { "include" }
+		conf_links()
+
+		if not is_vs() then
+			buildoptions{ "-std=c++17" }
+		else
+			buildoptions{ "/std:c++17", "/utf-8" }
+		end
+
+		configuration "debug"
+			defines { "DEBUG" }
+			flags { "Symbols" }
+			targetname "efsw-fuzz-debug"
+			conf_warnings()
+
+		configuration "release"
+			defines { "NDEBUG" }
+			flags { "Optimize" }
+			targetname "efsw-fuzz-release"
+			conf_warnings()
+
+		configuration "relwithdbginfo"
+			defines { "NDEBUG" }
+			flags { "Optimize", "Symbols" }
+			targetname "efsw-fuzz-reldbginfo"
 			conf_warnings()
 
 	project "efsw-test-stdc"

@@ -43,6 +43,10 @@ class FileWatcherKqueue : public FileWatcherImpl {
 	std::vector<std::string> directories() override;
 
   protected:
+	/// Called once a watch's directory is listed into its snapshot, before its entries are
+	/// watched: what changes from then on is for the directory's events to report.
+	virtual void directoryListed( const std::string& /*directory*/ ) {}
+
 	/// Map of WatchID to WatchStruct pointers
 	WatchMap mWatches;
 

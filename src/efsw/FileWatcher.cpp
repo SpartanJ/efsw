@@ -19,6 +19,10 @@
 #include <efsw/FileWatcherFSEvents.hpp>
 #define FILEWATCHER_IMPL FileWatcherFSEvents
 #define BACKEND_NAME "FSEvents"
+#elif EFSW_PLATFORM == EFSW_PLATFORM_HAIKU
+#include <efsw/FileWatcherHaiku.hpp>
+#define FILEWATCHER_IMPL FileWatcherHaiku
+#define BACKEND_NAME "Haiku"
 #else
 #define FILEWATCHER_IMPL FileWatcherGeneric
 #define BACKEND_NAME "Generic"
@@ -47,7 +51,8 @@ FileWatcher::FileWatcher( bool useGenericFileWatcher, unsigned int pollingFreque
 	} else {
 		efDEBUG( "Using backend: %s\n", BACKEND_NAME );
 
-#if EFSW_PLATFORM == EFSW_PLATFORM_KQUEUE || EFSW_PLATFORM == EFSW_PLATFORM_GENERIC
+#if EFSW_PLATFORM == EFSW_PLATFORM_KQUEUE || EFSW_PLATFORM == EFSW_PLATFORM_HAIKU || \
+	EFSW_PLATFORM == EFSW_PLATFORM_GENERIC
 		mImpl = new FILEWATCHER_IMPL( this, pollingFrequencyMs );
 #else
 		mImpl = new FILEWATCHER_IMPL( this );

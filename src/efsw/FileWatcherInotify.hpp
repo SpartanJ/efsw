@@ -49,6 +49,10 @@ class FileWatcherInotify : public FileWatcherImpl {
 	/// The event queue overflowed and events were lost: tells every registration once.
 	void reportOverflow();
 
+	/// Lists a directory whose native watch was just installed, or relocated. Virtual so that
+	/// tests can move the directory between the two.
+	virtual FileInfoList listDirectory( const std::string& directory );
+
 	/// Logical watches by native inotify descriptor. A native descriptor watches one physical
 	/// directory, and normally has one owner. It has several owners when registrations overlap
 	/// after a topology change, for example when a directory holding an explicit registration
@@ -135,8 +139,37 @@ class FileWatcherInotify : public FileWatcherImpl {
 	void ownersLocked( int wd, std::vector<WatcherInotify*>& owners ) const;
 
 	/// A watched directory moved: every logical watch at or below oldPath, whatever its
-	/// registration, now lives below newPath. mWatchesLock must be held.
+	/// registration, now lives below newPath. Not the roots and link targets added after the move
+	/// being handled, to a directory that took oldPath, nor the watches below them. mWatchesLock
+	/// must be held.
 	void renameWatchedDirectoriesLocked( const std::string& oldPath, const std::string& newPath );
+
+	/// A watched directory was moved. Its parent's watch tells where, but a root and the target of
+	/// a followed link may have none, and inotify does not tell: it is looked for next to its old
+	/// path, and where a watch saw a directory arrive last. If it is not there, the registration
+	/// of the root ends, or the target is not watched anymore. So it goes for the roots and targets
+	/// inside it, and their listeners are told.
+	void unwatchedMove( WatcherInotify* moved );
+
+	/// @return Whether the registration was not removed, nor ended.
+	bool isRegistered( WatchID registration );
+
+	/// @return The path of a directory that is not at its watch's anymore, or an empty string.
+	std::string findMoved( const WatcherInotify* watch );
+
+	/// The bytes read from the inotify descriptor. Changed with the read, under mReadLock, so that
+	/// queueEnd() counts each byte once.
+	uint64_t mRead{ 0 };
+	Mutex mReadLock;
+
+	/// @return The position of the next event to be queued, in the stream of everything read.
+	uint64_t queueEnd();
+
+	/// The position of the event being handled. Only used by the event thread.
+	uint64_t mCurrentEvent{ 0 };
+
+	/// The path of the last directory that arrived in a watched one. Only used by the event thread.
+	std::string mLastArrival;
 
 	/// Installs recursive coverage of a directory that arrived in a watched one.
 	/// @param arrived The directory's name in watch, when an event reported it: if it no longer
@@ -146,8 +179,45 @@ class FileWatcherInotify : public FileWatcherImpl {
 	/// The directories that had moved on when their arrival was handled, by their parent's watch:
 	/// a later event that relocates the parent, in this batch or another, brings them back.
 	/// Dropped when the parent reports them deleted or moved away, or when the parent's watch is
-	/// deleted. Only used by the event thread.
+	/// deleted. An empty name stands for the watch's own children, when its listing found it
+	/// gone. Only used by the event thread.
 	std::unordered_multimap<WatcherInotify*, std::string> mPendingCoverage;
+	/// The watches of followed symbolic links, by the link's name in their parent's directory:
+	/// they watch the target at its own path, which is not below the link's, so that a Delete
+	/// or a move of the link finds them by name. Changed under mWatchesLock.
+	std::unordered_map<WatcherInotify*, std::string> mFollowedLinks;
+	/// Follows a followed link's rename or move to the watch's directory: within the
+	/// registration its watch changes parent and name; from another, the old one is removed,
+	/// unless that registration watches the destination too, and this registration follows the
+	/// link again.
+	void moveFollowedLink( WatcherInotify* watch, const std::string& filename,
+						   const std::string& oldFilename );
+
+	/// The watch of the followed link with the name in the parent's directory, or NULL.
+	/// mWatchesLock must be held.
+	WatcherInotify* followedLinkLocked( WatcherInotify* parent, const std::string& name );
+
+	/// The other links of a registration to a followed link's target, by the target's path:
+	/// the watch of the link's directory, and the link's name in it. A target has one watch per
+	/// registration, of the link followed last, which replaced the watches of those. Checked
+	/// when that link goes. Kept by the directory's watch, whose path follows renames, and by
+	/// name: updated when the link is renamed, dropped when it is deleted, leaves the
+	/// registration, or its directory's watch goes. Changed under mWatchesLock.
+	std::unordered_multimap<std::string, std::pair<WatcherInotify*, std::string>> mOtherLinks;
+
+	/// An entry of a directory renamed, moved to another directory, or deleted (newParent
+	/// NULL): the other link it may be follows it, within its registration, or is dropped.
+	/// mWatchesLock must be held.
+	void moveOtherLinkLocked( WatcherInotify* oldParent, const std::string& oldName,
+							  WatcherInotify* newParent, const std::string& newName );
+
+	/// A followed link goes: its watch moves to another link of its registration to the same
+	/// target, if one is left, so that the target is still watched. mWatchesLock must be held.
+	/// @param leaving A watch being removed with the link inside it: links inside it are not
+	/// left.
+	/// @return Whether it moved; if not, the caller removes it.
+	bool handOverFollowedLinkLocked( WatcherInotify* link, const WatcherInotify* leaving = NULL );
+
 	/// The watches with pending directories that renameWatchedDirectoriesLocked() relocated.
 	std::vector<WatcherInotify*> mRelocated;
 	/// Installs the coverage of the pending directories of the relocated watches that exist

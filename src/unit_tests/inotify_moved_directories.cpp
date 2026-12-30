@@ -544,4 +544,72 @@ UTEST( InotifyMovedDirectories, ParentMovesBetweenArrivalCheckAndRegistration ) 
 	removeDirectory( root );
 }
 
+// A directory renamed on after its native watch was installed, before discovery listed it: the
+// listing found nothing, though the native watch followed the directory. Its subdirectories
+// must be watched at its new path, whether it was renamed within its registration or moved on
+// into another.
+static void checkRenamedBeforeItsListing( bool intoAnother, int& failures ) {
+	const std::string root = getTemporaryDirectory() + "_renamed_before_listing";
+	const std::string first = root + "/a";
+	const std::string second = root + "/b";
+	const std::string arrival = first + "/m";
+	const std::string renamed = ( intoAnother ? second : first ) + "/k";
+	removeDirectory( root );
+	for ( const std::string& dir :
+		  { root, first, second, root + "/out", root + "/out/m", root + "/out/m/d" } ) {
+		if ( !createDirectory( dir ) ) {
+			++failures;
+			return;
+		}
+	}
+	class RenamingWatcher : public LockableWatcher {
+	  public:
+		std::string Arrival;
+		std::string Renamed;
+		bool Moved{ false };
+
+	  protected:
+		efsw::FileInfoList listDirectory( const std::string& directory ) override {
+			if ( !Moved && directory == Arrival + "/" )
+				Moved = renameFile( Arrival, Renamed );
+			return LockableWatcher::listDirectory( directory );
+		}
+	};
+	PathListener listener;
+	{
+		RenamingWatcher watcher;
+		StopBeforeDestruction stop{ watcher };
+		watcher.Arrival = arrival;
+		watcher.Renamed = renamed;
+		if ( watcher.addWatch( first, &listener, true, crossMoves ) <= 0 ||
+			 watcher.addWatch( second, &listener, true, crossMoves ) <= 0 ) {
+			++failures;
+			return;
+		}
+		watcher.watch();
+		if ( !renameFile( root + "/out/m", arrival ) ||
+			 !listener.waitFor( efsw::Actions::Moved, renamed ) || !watcher.Moved ||
+			 !listener.settle( first ) || !listener.settle( second ) ) {
+			++failures;
+			return;
+		}
+		createFile( renamed + "/d/late", "" );
+		if ( !listener.waitFor( efsw::Actions::Add, renamed + "/d/late" ) )
+			++failures;
+	}
+	removeDirectory( root );
+}
+
+UTEST( InotifyMovedDirectories, DirectoryRenamedBeforeItsListingKeepsItsSubdirectoriesWatched ) {
+	int failures = 0;
+	checkRenamedBeforeItsListing( false, failures );
+	EXPECT_EQ( 0, failures );
+}
+
+UTEST( InotifyMovedDirectories, DirectoryMovedOnBeforeItsListingKeepsItsSubdirectoriesWatched ) {
+	int failures = 0;
+	checkRenamedBeforeItsListing( true, failures );
+	EXPECT_EQ( 0, failures );
+}
+
 #endif

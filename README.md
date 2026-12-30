@@ -19,6 +19,8 @@ Entropia File System Watcher ![efsw](https://web.ensoft.dev/efsw/efsw-logo.svg)
 
 * FreeBSD/BSD via [kqueue](http://en.wikipedia.org/wiki/Kqueue)
 
+* Haiku via its [node monitor](https://www.haiku-os.org/docs/api/NodeMonitor_8h.html)
+
 * OS-independent generic watcher
 (polling the disk for directory snapshots and comparing them periodically)
 
@@ -113,7 +115,7 @@ or
 
 There is also a cmake file that I don't officially support but it works just fine, provided by [Mohammed Nafees](https://github.com/mnafees) and improved by [Eugene Shalygin](https://github.com/zeule).
 
-The premake workspace also builds the unit tests (`efsw-unit_tests`).
+The premake workspace also builds the unit tests (`efsw-unit_tests`). Premake and cmake also build a file system fuzzer (`efsw-fuzz`) that replays the events efsw reports against random changes to real directories: see [src/fuzz/README.md](src/fuzz/README.md).
 
 **Packages**
 ------------
@@ -147,6 +149,11 @@ Community has been kind and contributed the recipes for different popular packag
   for example when a directory holding a registration is moved into a recursively watched tree:
   efsw then shares the native watch, delivers its events to every registration covering the
   directory, and removing one of them keeps the others working.
+* A watched directory that is renamed is still watched, and reported at its new path. When it is
+  moved to another directory that efsw does not watch, inotify does not tell where: the watch ends,
+  and `handleMissedFileActions()` is called. The same goes for the target of a followed link, whose
+  registration goes on without it. Neither is noticed when only a directory above it is renamed or
+  moved.
 
 ### Windows
 
@@ -166,6 +173,20 @@ Community has been kind and contributed the recipes for different popular packag
 * Below macOS 10.5 only kqueue is available, and efsw has to be compiled separately for it, since
   the FSEvents backend cannot be compiled there.
 
+### Haiku (node monitor)
+
+* Recursive watching uses one node monitor per directory, and one more per volume. When they run
+  out, efsw raises the limit of the process (`RLIMIT_NOVMON`) to the largest one allowed, 65536 by
+  default. The directories beyond that limit fall back to the generic watcher, with its limitations.
+* As on Linux, overlapping recursive registrations are rejected with `Errors::FileOverlapping`, and
+  what a new or arriving directory already contains is not reported.
+* A file renamed over another one is reported as a `Delete` of that one and a `Moved`.
+* A watched directory that is renamed or moved, or the target of a followed link, is still watched,
+  and reported at its new path. This is not noticed when only a directory above it is renamed.
+* When a directory cannot be read, as without permission or file descriptors left, what is below it
+  may not be watched: `handleMissedFileActions()` is called.
+* The system does not tell when it drops messages of the node monitor, so efsw cannot report it.
+
 ### kqueue (FreeBSD/BSD and macOS)
 
 * kqueue is limited by the number of file descriptors a process may open, around 18000 on BSD and
@@ -176,8 +197,8 @@ Community has been kind and contributed the recipes for different popular packag
 Setting `Options::ReportCrossDirectoryMoves` reports a move between directories as one `Moved`
 event, whose `oldFilename` is the absolute source path. It works within a recursive watch, and
 between separately registered watches of one `FileWatcher` when both enable the option. It is
-best-effort, and supported only by native inotify, Windows extended notifications and granular
-FSEvents (macOS 10.7 and later).
+best-effort, and supported only by native inotify, Windows extended notifications, granular
+FSEvents (macOS 10.7 and later) and Haiku's node monitor.
 
 The generic watcher and kqueue ignore this option entirely, both between separate registrations
 and between directories within one recursive watch. This also applies when generic polling is

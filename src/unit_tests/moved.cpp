@@ -6,6 +6,7 @@
 #include <efsw/WatcherFSEvents.hpp>
 #endif
 #ifdef EFSW_PLATFORM_POSIX
+#include <errno.h>
 #include <unistd.h>
 #endif
 
@@ -129,7 +130,8 @@ UTEST( Moved, MoveFileBetweenDirectories ) {
 }
 
 #if EFSW_PLATFORM == EFSW_PLATFORM_INOTIFY || EFSW_PLATFORM == EFSW_PLATFORM_FSEVENTS || \
-	EFSW_PLATFORM == EFSW_PLATFORM_KQUEUE || EFSW_PLATFORM == EFSW_PLATFORM_WIN32
+	EFSW_PLATFORM == EFSW_PLATFORM_KQUEUE || EFSW_PLATFORM == EFSW_PLATFORM_WIN32 || \
+	EFSW_PLATFORM == EFSW_PLATFORM_HAIKU
 UTEST( Moved, CrossDirectoryBetweenIndependentWatchesIsMoved ) {
 	std::string sourceDir = getTemporaryDirectory() + "_source";
 	std::string destinationDir = getTemporaryDirectory() + "_destination";
@@ -314,6 +316,11 @@ UTEST( Moved, CrossDirectoryDirectoryKeepsSubtreeWatched ) {
 #endif
 
 #ifdef EFSW_PLATFORM_POSIX
+// Haiku's BFS, for one, refuses them.
+static bool hardLinksUnavailable( int error ) {
+	return error == EPERM || error == ENOTSUP || error == EOPNOTSUPP;
+}
+
 UTEST( Moved, GenericHardLinkCreationIsAdd ) {
 	if ( !useGeneric )
 		return;
@@ -334,7 +341,13 @@ UTEST( Moved, GenericHardLinkCreationIsAdd ) {
 	EXPECT_TRUE( listener.waitForActions( efsw::Actions::Add, "watch_ready" ) );
 	listener.clearEvents();
 
-	EXPECT_EQ( 0, link( sourceFile.c_str(), newLink.c_str() ) );
+	if ( 0 != link( sourceFile.c_str(), newLink.c_str() ) ) {
+		const int error = errno;
+		fileWatcher.removeWatch( testDir );
+		removeDirectory( testDir );
+		ASSERT_TRUE( hardLinksUnavailable( error ) );
+		UTEST_SKIP( "the filesystem has no hard links" );
+	}
 	EXPECT_TRUE( listener.waitForActions( efsw::Actions::Add, "a_link.txt" ) );
 	EXPECT_FALSE( listener.checkEvent( efsw::Actions::Moved, "a_link.txt" ) );
 
@@ -357,7 +370,12 @@ UTEST( Moved, GenericHardLinkRenameStaysDeleteAdd ) {
 	std::string otherLink = sourceDir + "/other_link.txt";
 	std::string destinationFile = destinationDir + "/new_name.txt";
 	EXPECT_TRUE( createFile( sourceFile, "content" ) );
-	EXPECT_EQ( 0, link( sourceFile.c_str(), otherLink.c_str() ) );
+	if ( 0 != link( sourceFile.c_str(), otherLink.c_str() ) ) {
+		const int error = errno;
+		removeDirectory( testDir );
+		ASSERT_TRUE( hardLinksUnavailable( error ) );
+		UTEST_SKIP( "the filesystem has no hard links" );
+	}
 
 	TestListener listener;
 	efsw::FileWatcher fileWatcher( true, 100 );

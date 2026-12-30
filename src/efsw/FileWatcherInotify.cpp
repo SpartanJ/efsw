@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -84,6 +85,10 @@ WatchID FileWatcherInotify::addWatch( const std::string& directory, FileWatchLis
 	if ( NULL != parent && parent->Removed )
 		return Errors::WatcherFailed;
 
+	// Before the path is looked up: a move after that is one of this directory. Only for the roots
+	// and the followed links, since it takes as long as the queue is.
+	uint64_t since = NULL == parent ? queueEnd() : 0;
+
 	std::string dir( directory );
 
 	FileSystem::dirAddSlashAtEnd( dir );
@@ -103,6 +108,9 @@ WatchID FileWatcherInotify::addWatch( const std::string& directory, FileWatchLis
 	std::string link( FileSystem::getLinkRealPath( dir, curPath ) );
 
 	if ( "" != link ) {
+		if ( NULL != parent )
+			since = queueEnd();
+
 		/// Avoid adding symlinks directories if it's now enabled
 		if ( NULL != parent && !mFileWatcher->followSymlinks() ) {
 			return Errors::Log::createLastError( Errors::FileOutOfScope, dir );
@@ -135,7 +143,7 @@ WatchID FileWatcherInotify::addWatch( const std::string& directory, FileWatchLis
 
 	int wd = inotify_add_watch( mFD, dir.c_str(),
 								IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_MOVED_FROM |
-									IN_DELETE | IN_MODIFY );
+									IN_DELETE | IN_MODIFY | IN_MOVE_SELF );
 
 	if ( wd < 0 ) {
 		if ( errno == ENOENT ) {
@@ -161,6 +169,19 @@ WatchID FileWatcherInotify::addWatch( const std::string& directory, FileWatchLis
 				// This registration already watches the directory under a stale path.
 				if ( NULL == owner->Parent )
 					return Errors::Log::createLastError( Errors::FileRepeated, directory );
+				// Or through another link, which is still there: kept, to follow it if this
+				// one goes.
+				auto followed = mFollowedLinks.find( owner );
+				if ( followed != mFollowedLinks.end() ) {
+					bool known = false;
+					auto others = mOtherLinks.equal_range( owner->Directory );
+					for ( auto it = others.first; it != others.second && !known; ++it )
+						known = it->second.first == owner->Parent &&
+								it->second.second == followed->second;
+					if ( !known )
+						mOtherLinks.emplace( owner->Directory,
+											 std::make_pair( owner->Parent, followed->second ) );
+				}
 				removeWatchLocked( owner, true );
 			}
 		}
@@ -182,15 +203,27 @@ WatchID FileWatcherInotify::addWatch( const std::string& directory, FileWatchLis
 	{
 		Lock lock( mWatchesLock );
 		registerWatchLocked( pWatch );
+		if ( NULL != parent && "" != link )
+			mFollowedLinks[pWatch] = FileSystem::fileNameFromPath( directory );
+	}
+
+	if ( NULL == parent || "" != link ) {
+		pWatch->Identity = fi.identity();
+		pWatch->Since = since;
 	}
 
 	if ( NULL == pWatch->Parent ) {
+		pWatch->AddedDirectory = dir;
 		Lock l( mRealWatchesLock );
 		mRealWatches[pWatch->ID] = pWatch;
 	}
 
 	if ( pWatch->Recursive ) {
-		FileInfoList files = FileSystem::filesInfoFromPath( pWatch->Directory );
+		FileInfoList files = listDirectory( pWatch->Directory );
+		// Renamed on since its native watch was installed, which followed it, the listing
+		// found nothing: its children are listed again once the rename relocates it.
+		if ( fromInternalEvent && parent != NULL && !FileSystem::isDirectory( pWatch->Directory ) )
+			mPendingCoverage.emplace( pWatch, "" );
 
 		if ( fromInternalEvent && parent != NULL && syntheticEvents ) {
 			for ( const auto& file : files ) {
@@ -277,6 +310,22 @@ void FileWatcherInotify::removeWatchLocked( WatcherInotify* watch, bool skipInot
 	if ( watch->Removed )
 		return;
 
+	// A followed link below goes with it, unless another link of its registration to the same
+	// target is left outside: its watch moves there, as when the link itself goes.
+	if ( !mFollowedLinks.empty() ) {
+		std::vector<WatcherInotify*> below;
+		for ( WatcherInotify* child : watch->Children )
+			below.push_back( child );
+		while ( !below.empty() ) {
+			WatcherInotify* child = below.back();
+			below.pop_back();
+			if ( mFollowedLinks.count( child ) && handOverFollowedLinkLocked( child, watch ) )
+				continue;
+			for ( WatcherInotify* grandchild : child->Children )
+				below.push_back( grandchild );
+		}
+	}
+
 	// Every watch below this one belongs to the same registration and must go with it;
 	// otherwise their Parent chain would point to a deleted watch. The subtree is walked
 	// through the child links, so the cost does not depend on the other watched directories.
@@ -292,8 +341,75 @@ void FileWatcherInotify::removeWatchLocked( WatcherInotify* watch, bool skipInot
 		unregisterWatchLocked( subtree[i], false );
 }
 
+bool FileWatcherInotify::handOverFollowedLinkLocked( WatcherInotify* link,
+													const WatcherInotify* leaving ) {
+	auto others = mOtherLinks.equal_range( link->Directory );
+	for ( auto it = others.first; it != others.second; ) {
+		if ( it->second.first->ID != link->ID ) {
+			++it;
+			continue;
+		}
+		WatcherInotify* parent = it->second.first;
+		const std::string name( it->second.second );
+		it = mOtherLinks.erase( it );
+		std::string curPath;
+		std::string target( FileSystem::getLinkRealPath( parent->Directory + name, curPath ) );
+		if ( target.empty() )
+			continue;
+		FileSystem::dirAddSlashAtEnd( target );
+		if ( target != link->Directory )
+			continue;
+		// Not a link inside the target, or inside the watch leaving, which go with them.
+		bool inside = false;
+		for ( WatcherInotify* up = parent; NULL != up && !inside; up = up->Parent )
+			inside = up == link || up == leaving;
+		if ( inside )
+			continue;
+		setParentLocked( link, parent );
+		mFollowedLinks[link] = name;
+		return true;
+	}
+	return false;
+}
+
+WatcherInotify* FileWatcherInotify::followedLinkLocked( WatcherInotify* parent,
+														const std::string& name ) {
+	if ( mFollowedLinks.empty() )
+		return NULL;
+	for ( WatcherInotify* child : parent->Children ) {
+		auto link = mFollowedLinks.find( child );
+		if ( link != mFollowedLinks.end() && link->second == name )
+			return child;
+	}
+	return NULL;
+}
+
+void FileWatcherInotify::moveOtherLinkLocked( WatcherInotify* oldParent, const std::string& oldName,
+											  WatcherInotify* newParent,
+											  const std::string& newName ) {
+	for ( auto it = mOtherLinks.begin(); it != mOtherLinks.end(); ) {
+		if ( it->second.first != oldParent || it->second.second != oldName ) {
+			++it;
+		} else if ( NULL != newParent && newParent->ID == oldParent->ID ) {
+			it->second = std::make_pair( newParent, newName );
+			++it;
+		} else {
+			it = mOtherLinks.erase( it );
+		}
+	}
+}
+
 void FileWatcherInotify::unregisterWatchLocked( WatcherInotify* watch, bool skipInotifyRemove ) {
 	watch->Removed = true;
+	if ( !mFollowedLinks.empty() )
+		mFollowedLinks.erase( watch );
+	// The other links in its directory: their entries would point to a deleted watch.
+	for ( auto it = mOtherLinks.begin(); it != mOtherLinks.end(); ) {
+		if ( it->second.first == watch )
+			it = mOtherLinks.erase( it );
+		else
+			++it;
+	}
 	unindexWatchLocked( watch );
 	setParentLocked( watch, NULL );
 
@@ -342,6 +458,9 @@ void FileWatcherInotify::removeWatch( const std::string& directory ) {
 				watch = real.second;
 				break;
 			}
+			// One that was moved is also known by the path it was added with.
+			if ( real.second->AddedDirectory == dir )
+				watch = real.second;
 		}
 	}
 	if ( NULL == watch ) {
@@ -387,10 +506,19 @@ Watcher* FileWatcherInotify::watcherContainsDirectory( std::string dir, WatchID 
 
 void FileWatcherInotify::renameWatchedDirectoriesLocked( const std::string& oldPath,
 														 const std::string& newPath ) {
+	// Another directory can take the old path, and roots and link targets be added in it, before
+	// the move is handled: they stay, with the watches below them. What is on disk by now does not
+	// tell, since any of these directories may have moved again.
+	auto isInAnother = [&]( WatcherInotify* watch ) {
+		while ( NULL != watch->Parent && !mFollowedLinks.count( watch ) )
+			watch = watch->Parent;
+		return -1 != String::strStartsWith( oldPath, watch->Directory ) &&
+			   mCurrentEvent < watch->Since;
+	};
 	std::vector<WatcherInotify*> tops;
 	for ( auto& native : mWatches ) {
 		for ( WatcherInotify* moved : native.second ) {
-			if ( -1 == String::strStartsWith( oldPath, moved->Directory ) )
+			if ( -1 == String::strStartsWith( oldPath, moved->Directory ) || isInAnother( moved ) )
 				continue;
 			unindexWatchLocked( moved );
 			if ( !mPendingCoverage.empty() && mPendingCoverage.count( moved ) )
@@ -420,6 +548,104 @@ void FileWatcherInotify::renameWatchedDirectoriesLocked( const std::string& oldP
 		WatcherInotify* parent = findWatchLocked( parentPath, moved->ID );
 		if ( parent && parent != moved->Parent )
 			setParentLocked( moved, parent );
+	}
+}
+
+std::string FileWatcherInotify::findMoved( const WatcherInotify* watch ) {
+	auto isWatched = [watch]( const std::string& path ) {
+		return FileInfo( path, true ).identity() == watch->Identity;
+	};
+	if ( !mLastArrival.empty() && isWatched( mLastArrival ) )
+		return mLastArrival;
+	std::string parent( watch->Directory );
+	FileSystem::dirRemoveSlashAtEnd( parent );
+	parent = FileSystem::pathRemoveFileName( parent );
+	FileSystem::dirAddSlashAtEnd( parent );
+	for ( const FileInfo& entry : FileSystem::filesInfoFromPath( parent ) )
+		// The same directory may be found through a symbolic link.
+		if ( entry.identity() == watch->Identity && isWatched( entry.Filepath ) )
+			return entry.Filepath;
+	return "";
+}
+
+uint64_t FileWatcherInotify::queueEnd() {
+	Lock lock( mReadLock );
+	int queued = 0;
+	if ( ioctl( mFD, FIONREAD, &queued ) < 0 )
+		queued = 0;
+	return mRead + static_cast<uint64_t>( queued );
+}
+
+bool FileWatcherInotify::isRegistered( WatchID registration ) {
+	Lock lock( mRealWatchesLock );
+	return mRealWatches.count( registration ) != 0;
+}
+
+void FileWatcherInotify::unwatchedMove( WatcherInotify* moved ) {
+	Lock initLock( mInitLock );
+	if ( NULL != moved->Parent && !mFollowedLinks.count( moved ) )
+		return;
+	// Moved with a watched directory that told its new path, or moved back.
+	if ( moved->Removed || FileInfo( moved->Directory ).identity() == moved->Identity )
+		return;
+
+	const std::string oldPath( moved->Directory );
+	std::string newPath( findMoved( moved ) );
+	if ( !newPath.empty() ) {
+		FileSystem::dirAddSlashAtEnd( newPath );
+		{
+			Lock lock( mWatchesLock );
+			renameWatchedDirectoriesLocked( oldPath, newPath );
+		}
+		coverRelocated();
+		return;
+	}
+
+	std::vector<WatcherInotify*> ended;
+	{
+		Lock lock( mWatchesLock );
+		{
+			// Something else may have its old path already, and be watched there.
+			auto isLost = [&oldPath]( const WatcherInotify* watch ) {
+				return -1 != String::strStartsWith( oldPath, watch->Directory ) &&
+					   FileInfo( watch->Directory ).identity() != watch->Identity;
+			};
+			Lock l( mRealWatchesLock );
+			for ( const auto& real : mRealWatches )
+				if ( isLost( real.second ) )
+					ended.push_back( real.second );
+			for ( const auto& link : mFollowedLinks )
+				if ( isLost( link.first ) )
+					ended.push_back( link.first );
+		}
+	}
+	// The inner ones first, so that none is in the way when a listener watches a path again.
+	std::stable_sort( ended.begin(), ended.end(),
+					  []( const WatcherInotify* left, const WatcherInotify* right ) {
+						  return left->Directory.size() > right->Directory.size();
+					  } );
+	// They are deleted after the batch.
+	for ( WatcherInotify* watch : ended ) {
+		// Not if the listener of another one removed it, and maybe deleted its listener.
+		if ( watch->Removed )
+			continue;
+		WatcherInotify* parent = watch->Parent;
+		std::string link;
+		{
+			Lock lock( mWatchesLock );
+			if ( NULL != parent )
+				link = parent->Directory + mFollowedLinks[watch];
+			removeWatchLocked( watch );
+		}
+		// The link may lead to another directory by now.
+		if ( NULL != parent )
+			checkForNewWatcher( parent, link );
+		// Its synthetic events may have made the listener remove the registration, and maybe
+		// delete the listener.
+		if ( NULL != parent && !isRegistered( watch->ID ) )
+			continue;
+		if ( watch->Listener )
+			watch->Listener->handleMissedFileActions( watch->ID, watch->Directory );
 	}
 }
 
@@ -453,13 +679,22 @@ void FileWatcherInotify::run() {
 	struct Source {
 		int fd;
 		const Atomic<bool>& initOK;
+		uint64_t& total;
+		Mutex& lock;
 
 		bool wait( int timeoutMs ) {
 			pollfd more = { fd, POLLIN, 0 };
 			return poll( &more, 1, timeoutMs ) > 0 && ( more.revents & POLLIN );
 		}
 
-		ssize_t read( char* buffer, size_t size ) { return ::read( fd, buffer, size ); }
+		// Only called when there is something to read: it does not wait with the lock.
+		ssize_t read( char* buffer, size_t size ) {
+			Lock l( lock );
+			const ssize_t length = ::read( fd, buffer, size );
+			if ( length > 0 )
+				total += static_cast<uint64_t>( length );
+			return length;
+		}
 
 		long long nowMs() const {
 			return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -484,7 +719,7 @@ void FileWatcherInotify::run() {
 	InotifyBatch batch;
 	batch.Events.reserve( 64 );
 	batch.Destinations.reserve( 16 );
-	Source source{ mFD, mInitOK };
+	Source source{ mFD, mInitOK, mRead, mReadLock };
 	// Scratch buffers reused for every event.
 	std::vector<WatcherInotify*> owners;
 	std::vector<WatcherInotify*> destinationOwners;
@@ -563,6 +798,7 @@ void FileWatcherInotify::run() {
 				pendingMoves.clear();
 
 				for ( const auto& event : batch.Events ) {
+					mCurrentEvent = event.position;
 					// An overflow belongs to no watch descriptor: its wd is -1.
 					if ( event.mask & IN_Q_OVERFLOW ) {
 						reportOverflow();
@@ -587,6 +823,16 @@ void FileWatcherInotify::run() {
 							}
 						}
 					}
+
+					if ( event.mask & IN_MOVE_SELF ) {
+						for ( WatcherInotify* owner : owners )
+							unwatchedMove( owner );
+						continue;
+					}
+
+					if ( ( event.mask & IN_MOVED_TO ) && ( event.mask & IN_ISDIR ) &&
+						 !owners.empty() )
+						mLastArrival = owners[0]->Directory + event.filename;
 
 					if ( event.mask & IN_MOVED_FROM ) {
 						destinationOwners.clear();
@@ -699,6 +945,10 @@ void FileWatcherInotify::run() {
 	delete[] buff;
 }
 
+FileInfoList FileWatcherInotify::listDirectory( const std::string& directory ) {
+	return FileSystem::filesInfoFromPath( directory );
+}
+
 void FileWatcherInotify::coverRelocated() {
 	if ( mRelocated.empty() )
 		return;
@@ -714,7 +964,14 @@ void FileWatcherInotify::coverRelocated() {
 				++it;
 				continue;
 			}
-			paths.push_back( std::move( path ) );
+			if ( it->second.empty() ) {
+				// Its own listing found it gone: its subdirectories, at its new path.
+				for ( const FileInfo& child : listDirectory( path ) )
+					if ( child.isDirectory() && child.isReadable() )
+						paths.push_back( child.Filepath );
+			} else {
+				paths.push_back( std::move( path ) );
+			}
 			it = mPendingCoverage.erase( it );
 		}
 		// Discovery can defer children of its own and rehash mPendingCoverage. No iterator
@@ -750,6 +1007,50 @@ void FileWatcherInotify::checkForNewWatcher( Watcher* watch, std::string fpath,
 	// Do not check existence a second time and silently lose the arrival between the checks;
 	// a failed registration waits for the parent's relocation too.
 	mPendingCoverage.emplace( parent, arrived ? *arrived : FileSystem::fileNameFromPath( fpath ) );
+}
+
+void FileWatcherInotify::moveFollowedLink( WatcherInotify* watch, const std::string& filename,
+										   const std::string& oldFilename ) {
+	// The old name, absolute from another directory, or relative to the watch's.
+	const bool absolute = !oldFilename.empty() && oldFilename[0] == FileSystem::getOSSlash();
+	std::string oldDirectory( absolute ? FileSystem::pathRemoveFileName( oldFilename )
+									   : watch->Directory );
+	FileSystem::dirAddSlashAtEnd( oldDirectory );
+	const std::string oldName( absolute ? FileSystem::fileNameFromPath( oldFilename )
+										: oldFilename );
+	bool followAgain = false;
+	{
+		Lock lock( mWatchesLock );
+		// Within the registration, its own watch of the old directory, whatever other
+		// registrations watch it too: they follow their links with their own events.
+		WatcherInotify* own = absolute ? findWatchLocked( oldDirectory, watch->ID ) : watch;
+		if ( NULL != own ) {
+			if ( !mOtherLinks.empty() )
+				moveOtherLinkLocked( own, oldName, watch, filename );
+			if ( WatcherInotify* link = followedLinkLocked( own, oldName ) ) {
+				setParentLocked( link, watch );
+				mFollowedLinks[link] = filename;
+			}
+		} else {
+			auto range = mWatchesRef.equal_range( oldDirectory );
+			for ( auto it = range.first; it != range.second; ++it ) {
+				// A registration that watches the destination too keeps its link.
+				const bool stays = NULL != findWatchLocked( watch->Directory, it->second->ID );
+				if ( !stays && !mOtherLinks.empty() )
+					moveOtherLinkLocked( it->second, oldName, watch, filename );
+				WatcherInotify* link = followedLinkLocked( it->second, oldName );
+				if ( NULL == link )
+					continue;
+				// The one it entered follows it, as a new link.
+				followAgain = true;
+				// Left that registration.
+				if ( !stays && !handOverFollowedLinkLocked( link ) )
+					removeWatchLocked( link );
+			}
+		}
+	}
+	if ( followAgain )
+		checkForNewWatcher( watch, watch->Directory + filename );
 }
 
 void FileWatcherInotify::emitCrossDirectoryMove( Watcher* src, const std::string& srcFile,
@@ -900,6 +1201,10 @@ void FileWatcherInotify::handleAction( Watcher* watch, const std::string& filena
 			notify( watch, filename, Actions::Modified );
 		} else {
 			notify( watch, filename, Actions::Moved, watch->OldFileName );
+			// A followed link renamed or moved: its watch follows it, by name.
+			if ( !( action & IN_ISDIR ) && ( !mFollowedLinks.empty() || !mOtherLinks.empty() ) )
+				moveFollowedLink( static_cast<WatcherInotify*>( watch ), filename,
+								  watch->OldFileName );
 		}
 
 		// The event says whether a directory moved: by now it may have moved on, so the path
@@ -943,6 +1248,14 @@ void FileWatcherInotify::handleAction( Watcher* watch, const std::string& filena
 			Lock l( mWatchesLock );
 			if ( WatcherInotify* erased = findWatchLocked( fpath, watch->ID ) )
 				removeWatchLocked( erased );
+			// A followed link watches its target at the target's path: found by its name.
+			else if ( WatcherInotify* link =
+						  followedLinkLocked( static_cast<WatcherInotify*>( watch ), filename ) ) {
+				if ( !handOverFollowedLinkLocked( link ) )
+					removeWatchLocked( link );
+			} else if ( !mOtherLinks.empty() ) {
+				moveOtherLinkLocked( static_cast<WatcherInotify*>( watch ), filename, NULL, "" );
+			}
 		}
 	}
 }
