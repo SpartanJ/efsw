@@ -552,7 +552,9 @@ void FileWatcherHaiku::poll() {
 			continue;
 		if ( NULL == directory->Fallback )
 			createFallback( directory );
-		scanned.push_back( directory->Fallback );
+		// Not created if another directory took its path since the check above.
+		if ( NULL != directory->Fallback )
+			scanned.push_back( directory->Fallback );
 	}
 	for ( Watcher* watch : scanned )
 		if ( mInitOK && !watch->Retired )

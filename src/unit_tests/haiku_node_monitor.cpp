@@ -460,6 +460,57 @@ UTEST( HaikuNodeMonitor, PolledDirectoryMovedToAnotherRegistrationIsDeletedAndAd
 	removeDirectory( root );
 }
 
+namespace {
+
+// As when another directory takes the path of the polled one just before its generic watch is
+// created: when it is found, and again in the scan after that.
+struct LateFallback : public efsw::FileWatcherHaiku {
+	std::mutex AttemptsLock;
+	std::condition_variable Attempted;
+	int Attempts{ 0 };
+
+	LateFallback( efsw::FileWatcher* owner ) : FileWatcherHaiku( owner, 50 ) {}
+
+	void createFallback( Directory* directory ) override {
+		std::lock_guard<std::mutex> lock( AttemptsLock );
+		if ( ++Attempts > 2 )
+			FileWatcherHaiku::createFallback( directory );
+		Attempted.notify_one();
+	}
+
+	bool waitForAttempts( int count ) {
+		std::unique_lock<std::mutex> lock( AttemptsLock );
+		return Attempted.wait_for( lock, std::chrono::seconds( 5 ),
+								   [&] { return Attempts >= count; } );
+	}
+};
+
+} // namespace
+
+// A scan skips a directory that has no generic watch yet, and a later one creates it.
+UTEST( HaikuNodeMonitor, PolledDirectoryWithoutItsWatchIsSkipped ) {
+	if ( useGeneric )
+		return;
+	const std::string root = getTemporaryDirectory() + "_late";
+	removeDirectory( root );
+	ASSERT_TRUE( createDirectory( root ) );
+	{
+		AddListener listener;
+		efsw::FileWatcher owner( true );
+		LateFallback watcher( &owner );
+		ASSERT_GT( watcher.addWatch( root, &listener, true, {} ), 0 );
+		watcher.watch();
+		NoMonitorsLeft exhausted;
+		ASSERT_EQ( B_NO_MEMORY, exhausted.Status );
+		EXPECT_TRUE( createDirectory( root + "/polled" ) );
+		EXPECT_TRUE( listener.waitForActions( efsw::Actions::Add, "polled" ) );
+		EXPECT_TRUE( watcher.waitForAttempts( 3 ) );
+		EXPECT_TRUE( createFile( root + "/polled/file", "x" ) );
+		EXPECT_TRUE( listener.waitForActions( efsw::Actions::Add, "file" ) );
+	}
+	removeDirectory( root );
+}
+
 // A listener removes its registration from a callback of the polling.
 UTEST( HaikuNodeMonitor, PolledRegistrationRemovedFromItsCallback ) {
 	if ( useGeneric )

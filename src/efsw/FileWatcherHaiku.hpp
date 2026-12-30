@@ -174,8 +174,9 @@ class FileWatcherHaiku : public FileWatcherImpl {
 	/// Scans the directories polled.
 	void poll();
 
-	/// Creates the generic watch of a directory, unless another one has its path now.
-	void createFallback( Directory* directory );
+	/// Creates the generic watch of a directory, unless another one has its path now. Virtual so
+	/// that tests can have that happen.
+	virtual void createFallback( Directory* directory );
 
 	/// @return Whether an entry is a directory that is polled, or has one below.
 	bool holdsPolled( const Directory* directory, const std::string& name ) const;
