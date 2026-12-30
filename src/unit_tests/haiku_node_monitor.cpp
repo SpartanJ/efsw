@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -799,6 +800,141 @@ UTEST( HaikuNodeMonitor, RenamedLinkTargetIsReportedAtItsNewPath ) {
 	ASSERT_TRUE( link.reports( "/x/target", "before" ) );
 	ASSERT_TRUE( renameFile( link.Base + "/x/target", link.Base + "/x/renamed" ) );
 	EXPECT_TRUE( link.reports( "/x/renamed", "after" ) );
+}
+
+namespace {
+
+// base is watched, not recursively, and base/root/sub by another registration, made before or after
+// the first renames. The messages are held until all is done.
+struct HeldRenames {
+	std::string Base{ getTemporaryDirectory() + "_replaced" };
+	std::string Root{ Base + "/root" };
+	AddListener Parent, Inner;
+	efsw::FileWatcher Owner{ true };
+	HeldReader Watcher{ &Owner };
+	efsw::WatchID ParentId{ 0 }, InnerId{ 0 };
+	std::unique_ptr<SentMessages> Sent;
+
+	HeldRenames() {
+		Owner.followSymlinks( true );
+		Owner.allowOutOfScopeLinks( true );
+		removeDirectory( Base );
+		for ( const char* directory : { "", "/root", "/root/sub", "/links" } )
+			createDirectory( Base + directory );
+		ParentId = Watcher.addWatch( Base, &Parent, false, {} );
+		Watcher.hold( true );
+		Sent.reset( new SentMessages( Base ) );
+	}
+
+	~HeldRenames() {
+		Watcher.hold( false );
+		Watcher.removeWatch( ParentId );
+		Watcher.removeWatch( InnerId );
+		removeDirectory( Base );
+	}
+
+	bool watchInner( const std::string& directory ) {
+		InnerId = Watcher.addWatch( directory, &Inner, true, {} );
+		return InnerId > 0;
+	}
+
+	// Waits until the system has sent the message.
+	bool rename( const char* from, const char* to ) {
+		return renameFile( Base + from, Base + to ) && Sent->wait( 1 );
+	}
+
+	bool replaceRoot() {
+		return createDirectory( Root ) && Sent->wait( 1 ) && createDirectory( Root + "/sub" );
+	}
+
+	void handle() {
+		Watcher.hold( false );
+		Watcher.watch();
+	}
+
+	bool reports( const std::string& directory, const std::string& name ) {
+		return createFile( directory + "/" + name, "x" ) && reported( directory, name );
+	}
+
+	bool reported( const std::string& directory, const std::string& name ) {
+		return Inner.waitForActions( efsw::Actions::Add, name ) &&
+			   Inner.directoryOfAdd( name ) == directory + "/";
+	}
+};
+
+} // namespace
+
+// A directory took the path of the one renamed, and is registered before the rename is handled.
+UTEST( HaikuNodeMonitor, ReplacementOfARenamedDirectoryKeepsItsPath ) {
+	if ( useGeneric )
+		return;
+	HeldRenames held;
+	ASSERT_GT( held.ParentId, 0 );
+	ASSERT_TRUE( held.rename( "/root", "/away" ) );
+	ASSERT_TRUE( held.replaceRoot() );
+	ASSERT_TRUE( held.watchInner( held.Root + "/sub" ) );
+	held.handle();
+	EXPECT_TRUE( held.Parent.waitForActions( efsw::Actions::Moved, "away" ) );
+	EXPECT_TRUE( held.reports( held.Root + "/sub", "file" ) );
+}
+
+// The one renamed is renamed again.
+UTEST( HaikuNodeMonitor, ReplacementOfADirectoryRenamedTwiceKeepsItsPath ) {
+	if ( useGeneric )
+		return;
+	HeldRenames held;
+	ASSERT_TRUE( held.rename( "/root", "/away" ) );
+	ASSERT_TRUE( held.rename( "/away", "/further" ) );
+	ASSERT_TRUE( held.replaceRoot() );
+	ASSERT_TRUE( held.watchInner( held.Root + "/sub" ) );
+	held.handle();
+	EXPECT_TRUE( held.Parent.waitForActions( efsw::Actions::Moved, "further" ) );
+	EXPECT_TRUE( held.reports( held.Root + "/sub", "file" ) );
+}
+
+// The replacement is renamed too.
+UTEST( HaikuNodeMonitor, ReplacementRenamedAfterItsRegistrationIsReportedAtItsNewPath ) {
+	if ( useGeneric )
+		return;
+	HeldRenames held;
+	ASSERT_TRUE( held.rename( "/root", "/away" ) );
+	ASSERT_TRUE( held.replaceRoot() );
+	ASSERT_TRUE( held.watchInner( held.Root + "/sub" ) );
+	ASSERT_TRUE( createFile( held.Root + "/sub/first", "x" ) );
+	ASSERT_TRUE( held.rename( "/root", "/second" ) );
+	held.handle();
+	EXPECT_TRUE( held.reported( held.Root + "/sub", "first" ) );
+	EXPECT_TRUE( held.Parent.waitForActions( efsw::Actions::Moved, "second" ) );
+	EXPECT_TRUE( held.reports( held.Base + "/second/sub", "file" ) );
+}
+
+// What happens between two renames is reported at the path it had then.
+UTEST( HaikuNodeMonitor, FileCreatedBeforeTheDirectoryReturnsIsReportedWhereItWas ) {
+	if ( useGeneric )
+		return;
+	HeldRenames held;
+	ASSERT_TRUE( held.watchInner( held.Root + "/sub" ) );
+	ASSERT_TRUE( held.rename( "/root", "/away" ) );
+	ASSERT_TRUE( createFile( held.Base + "/away/sub/between", "x" ) );
+	ASSERT_TRUE( held.rename( "/away", "/root" ) );
+	held.handle();
+	EXPECT_TRUE( held.reported( held.Base + "/away/sub", "between" ) );
+	EXPECT_TRUE( held.reports( held.Root + "/sub", "after" ) );
+}
+
+// The replacement is the target of a link, followed when its creation is handled: before the
+// rename, though it was made after it.
+UTEST( HaikuNodeMonitor, ReplacementFollowedThroughALinkKeepsItsPath ) {
+	if ( useGeneric )
+		return;
+	HeldRenames held;
+	ASSERT_TRUE( held.watchInner( held.Base + "/links" ) );
+	std::filesystem::create_directory_symlink( held.Root + "/sub", held.Base + "/links/link" );
+	ASSERT_TRUE( held.rename( "/root", "/away" ) );
+	ASSERT_TRUE( held.replaceRoot() );
+	held.handle();
+	EXPECT_TRUE( held.Parent.waitForActions( efsw::Actions::Moved, "away" ) );
+	EXPECT_TRUE( held.reports( held.Root + "/sub", "file" ) );
 }
 
 #endif

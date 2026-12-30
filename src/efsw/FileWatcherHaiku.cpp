@@ -33,7 +33,7 @@
 namespace efsw {
 
 struct FileWatcherHaiku::Message {
-	enum Kind { Mark, Created, Removed, Moved, Changed };
+	enum Kind { Mark, PathMark, Created, Removed, Moved, Changed };
 
 	Kind What;
 	unsigned int Number;
@@ -52,7 +52,7 @@ struct FileWatcherHaiku::Message {
 
 struct FileWatcherHaiku::Monitor {
 	/// The codes of what is written to the port besides the messages of the kernel.
-	enum { MarkCode = 0x6566736d, StopCode = 0x65667371 };
+	enum { MarkCode = 0x6566736d, PathMarkCode = 0x65667370, StopCode = 0x65667371 };
 
 	/// Never runs: it only has the port where the kernel writes, which our thread reads. Running,
 	/// it would let the messages sent by its own team overtake the ones waiting in the port.
@@ -132,9 +132,9 @@ struct FileWatcherHaiku::Monitor {
 			if ( read < 0 || code == StopCode )
 				return;
 			Owner.messageRead();
-			if ( code == MarkCode ) {
+			if ( code == MarkCode || code == PathMarkCode ) {
 				Message message = Message();
-				message.What = Message::Mark;
+				message.What = code == MarkCode ? Message::Mark : Message::PathMark;
 				memcpy( &message.Number, buffer.data(), sizeof( message.Number ) );
 				push( std::move( message ) );
 				continue;
@@ -166,6 +166,8 @@ struct FileWatcherHaiku::Monitor {
 		if ( message.What == Message::Changed ) {
 			if ( !QueuedChanges.insert( message.Node ).second )
 				return;
+		} else if ( message.What == Message::PathMark ) {
+			// May come between the copies of one message, which are still to be told.
 		} else if ( message.What != Message::Mark ) {
 			// One copy arrives for each node involved that is monitored: both directories of a
 			// move, and the entry itself. The kernel sends them together. The same change cannot
@@ -248,7 +250,9 @@ struct FileWatcherHaiku::Monitor {
 
 	/// Queues a mark behind every message received so far. The system sends its messages from a
 	/// thread of its own: one of a change made just before may still come after the mark.
-	bool mark( unsigned int number ) { return write( MarkCode, &number, sizeof( number ) ); }
+	bool mark( unsigned int number, int32 code = MarkCode ) {
+		return write( code, &number, sizeof( number ) );
+	}
 
 	/// Retries once with the largest limit of monitors allowed, when they run out.
 	template <typename Watch> static status_t withinLimit( Watch watch ) {
@@ -592,6 +596,7 @@ void FileWatcherHaiku::process( const Message& message ) {
 	std::vector<Notification> notifications;
 	switch ( message.What ) {
 		case Message::Mark:
+		case Message::PathMark:
 			mCurrentMark = message.Number;
 			break;
 		case Message::Created:
@@ -900,6 +905,7 @@ FileWatcherHaiku::Directory* FileWatcherHaiku::monitor( Registration* registrati
 	directory->Parent = parent;
 	directory->Name = name;
 	directory->FixedPath = fixedPath;
+	directory->Since = registration->Since;
 	directory->Monitored = monitored;
 	directory->Fallback = NULL;
 	registration->ByNode[node] = directory;
@@ -1019,6 +1025,11 @@ void FileWatcherHaiku::setEntry( Directory* directory, const std::string& name,
 		listTree( added );
 }
 
+unsigned int FileWatcherHaiku::markPath() {
+	mMonitor->mark( ++mLastMark, Monitor::PathMarkCode );
+	return mLastMark;
+}
+
 void FileWatcherHaiku::follow( Directory* directory, const std::string& name, Entry& entry,
 							   std::vector<Directory*>* pending ) {
 	if ( !mFileWatcher->followSymlinks() )
@@ -1042,6 +1053,7 @@ void FileWatcherHaiku::follow( Directory* directory, const std::string& name, En
 		return;
 	}
 	Directory* added = monitor( registration, info.identity(), NULL, "", target );
+	added->Since = markPath();
 	entry.Covered = added;
 	if ( NULL != pending )
 		pending->push_back( added );
@@ -1211,7 +1223,8 @@ void FileWatcherHaiku::moveFixedPaths( const std::string& oldPath, const std::st
 									   std::vector<Directory*>& relocated ) {
 	relocateFixed(
 		[&]( const Directory* directory ) {
-			return directory->FixedPath.compare( 0, oldPath.size(), oldPath ) == 0
+			return static_cast<int>( mCurrentMark - directory->Since ) >= 0 &&
+						   directory->FixedPath.compare( 0, oldPath.size(), oldPath ) == 0
 					   ? newPath + directory->FixedPath.substr( oldPath.size() )
 					   : directory->FixedPath;
 		},
