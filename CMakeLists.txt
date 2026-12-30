@@ -7,6 +7,11 @@ if (NOT CMAKE_CXX_STANDARD)
 	set(CMAKE_CXX_STANDARD 11)
 endif()
 
+# Haiku links executables as shared objects: -fPIE is not enough for them.
+if(${CMAKE_SYSTEM_NAME} MATCHES "Haiku")
+	add_compile_options(-fPIC)
+endif()
+
 set(ESFW_MAIN_PROJECT OFF)
 
 if((CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR) AND(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME))
