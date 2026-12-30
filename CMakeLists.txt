@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.27 FATAL_ERROR)
 
-project(efsw VERSION 1.7.6)
+project(efsw VERSION 1.8.0)
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 if (NOT CMAKE_CXX_STANDARD)
