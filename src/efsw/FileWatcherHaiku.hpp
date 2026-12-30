@@ -92,6 +92,9 @@ class FileWatcherHaiku : public FileWatcherImpl {
 		Directory* Parent;
 		std::string Name;
 		std::string FixedPath;
+		/// The mark queued when FixedPath was found: older moves are not of this directory, but of
+		/// one that had the path before.
+		unsigned int Since;
 		std::unordered_map<std::string, Entry> Entries;
 		/// Whether its node is monitored: not anymore once the directory is deleted.
 		bool Monitored;
@@ -214,6 +217,9 @@ class FileWatcherHaiku : public FileWatcherImpl {
 	void setEntry( Directory* directory, const std::string& name, const FileIdentity& node,
 				   bool isDirectory, bool isLink, std::vector<Directory*>* pending );
 
+	/// Queues a mark, for a path found while messages are handled.
+	unsigned int markPath();
+
 	/// Covers the target of a link, if it is to be followed.
 	void follow( Directory* directory, const std::string& name, Entry& entry,
 				 std::vector<Directory*>* pending );
@@ -244,7 +250,8 @@ class FileWatcherHaiku : public FileWatcherImpl {
 
 	void stopMonitoring( Directory* directory );
 
-	/// A directory moved: roots and link targets inside it have a new path.
+	/// A directory moved: roots and link targets inside it have a new path. Not the ones whose
+	/// path was found after the move.
 	/// @param relocated Where to append those that do.
 	void moveFixedPaths( const std::string& oldPath, const std::string& newPath,
 						 std::vector<Directory*>& relocated );
