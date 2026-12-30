@@ -32,6 +32,8 @@ class InotifyBatch {
 		uint32_t mask;
 		uint32_t cookie;
 		std::string filename;
+		/// Where it is in the stream of everything read, in bytes.
+		uint64_t position;
 	};
 
 	static const int MoveDestinationWaitMs = 20;
@@ -71,6 +73,8 @@ class InotifyBatch {
   private:
 	/// The cookies of the sources in the batch without a destination yet.
 	std::unordered_set<uint32_t> mUnpaired;
+	/// The bytes parsed in all the batches.
+	uint64_t mParsed{ 0 };
 
 	void parse( const char* buffer, ssize_t length ) {
 		ssize_t i = 0;
@@ -78,7 +82,8 @@ class InotifyBatch {
 			const struct inotify_event* event =
 				reinterpret_cast<const struct inotify_event*>( buffer + i );
 			Events.push_back( Event{ event->wd, event->mask, event->cookie,
-									 event->len ? std::string( event->name ) : std::string() } );
+									 event->len ? std::string( event->name ) : std::string(),
+									 mParsed + static_cast<uint64_t>( i ) } );
 			if ( event->mask & IN_MOVED_FROM ) {
 				if ( !Destinations.count( event->cookie ) )
 					mUnpaired.insert( event->cookie );
@@ -88,6 +93,7 @@ class InotifyBatch {
 			}
 			i += sizeof( struct inotify_event ) + event->len;
 		}
+		mParsed += static_cast<uint64_t>( length );
 	}
 };
 

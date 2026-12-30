@@ -139,9 +139,9 @@ class FileWatcherInotify : public FileWatcherImpl {
 	void ownersLocked( int wd, std::vector<WatcherInotify*>& owners ) const;
 
 	/// A watched directory moved: every logical watch at or below oldPath, whatever its
-	/// registration, now lives below newPath. Not the roots and link targets that are still at
-	/// their path, in a directory that took oldPath since, nor the watches below them.
-	/// mWatchesLock must be held.
+	/// registration, now lives below newPath. Not the roots and link targets added after the move
+	/// being handled, to a directory that took oldPath, nor the watches below them. mWatchesLock
+	/// must be held.
 	void renameWatchedDirectoriesLocked( const std::string& oldPath, const std::string& newPath );
 
 	/// A watched directory was moved. Its parent's watch tells where, but a root and the target of
@@ -156,6 +156,17 @@ class FileWatcherInotify : public FileWatcherImpl {
 
 	/// @return The path of a directory that is not at its watch's anymore, or an empty string.
 	std::string findMoved( const WatcherInotify* watch );
+
+	/// The bytes read from the inotify descriptor. Changed with the read, under mReadLock, so that
+	/// queueEnd() counts each byte once.
+	uint64_t mRead{ 0 };
+	Mutex mReadLock;
+
+	/// @return The position of the next event to be queued, in the stream of everything read.
+	uint64_t queueEnd();
+
+	/// The position of the event being handled. Only used by the event thread.
+	uint64_t mCurrentEvent{ 0 };
 
 	/// The path of the last directory that arrived in a watched one. Only used by the event thread.
 	std::string mLastArrival;
