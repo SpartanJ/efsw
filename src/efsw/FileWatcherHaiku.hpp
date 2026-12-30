@@ -6,6 +6,7 @@
 #if EFSW_PLATFORM == EFSW_PLATFORM_HAIKU
 
 #include <efsw/FileInfo.hpp>
+#include <efsw/RetiringWatches.hpp>
 #include <functional>
 #include <map>
 #include <memory>
@@ -15,6 +16,8 @@
 #include <vector>
 
 namespace efsw {
+
+class WatcherGeneric;
 
 /// Implementation for Haiku based on its node monitor.
 ///
@@ -26,10 +29,13 @@ namespace efsw {
 /// directories are listed by node too, and it does not matter whether they were moved meanwhile.
 /// A listing may still be ahead of the queued messages: these are applied anyway, and lead to
 /// the same tree in the end.
+///
+/// A directory that cannot be monitored, as when the process has no node monitors left, is polled
+/// with all below it by a generic watch, on the event thread too.
 /// @class FileWatcherHaiku
 class FileWatcherHaiku : public FileWatcherImpl {
   public:
-	FileWatcherHaiku( FileWatcher* parent );
+	FileWatcherHaiku( FileWatcher* parent, unsigned int pollingFreq );
 
 	virtual ~FileWatcherHaiku();
 
@@ -55,6 +61,10 @@ class FileWatcherHaiku : public FileWatcherImpl {
 	std::vector<std::string> directories() override;
 
   protected:
+	/// Called by the thread that reads the port, before it queues each message. Virtual so that
+	/// tests can hold it, with the next messages still in the port.
+	virtual void messageRead() {}
+
 	struct IdentityHash {
 		size_t operator()( const FileIdentity& id ) const {
 			return std::hash<Uint64>()( id.second * 31 + id.first );
@@ -83,6 +93,8 @@ class FileWatcherHaiku : public FileWatcherImpl {
 		std::unordered_map<std::string, Entry> Entries;
 		/// Whether its node is monitored: not anymore once the directory is deleted.
 		bool Monitored;
+		/// Polls it, when it cannot be monitored. See mPolled.
+		WatcherGeneric* Fallback;
 
 		/// @return Its path, with a final separator.
 		std::string path() const;
@@ -99,6 +111,8 @@ class FileWatcherHaiku : public FileWatcherImpl {
 		/// The mark queued before its first monitor: older messages are not for it.
 		unsigned int Since;
 		Directory* Root;
+		/// Stands for the registration in the generic watches of directories inside it.
+		std::unique_ptr<Watcher> PollingOwner;
 		std::unordered_map<FileIdentity, Directory*, IdentityHash> ByNode;
 		std::unordered_set<Directory*> All;
 	};
@@ -133,8 +147,13 @@ class FileWatcherHaiku : public FileWatcherImpl {
 	WatchID mLastWatchID;
 	unsigned int mLastMark;
 	unsigned int mCurrentMark;
-	/// Registrations with directories left without monitor since the last callback.
-	std::vector<RegistrationPtr> mMissed;
+	/// The directories polled. One may have no generic watch for a while: until the queued messages
+	/// say where it is.
+	std::unordered_set<Directory*> mPolled;
+	RetiringWatches mRetiring;
+	unsigned int mPollingFreq;
+	/// Some covered directory has another path since the generic watches were told theirs.
+	bool mPathsChanged;
 	/// So that directories() does not wait for a callback.
 	Mutex mRootPathsLock;
 	std::map<WatchID, std::string> mRootPaths;
@@ -146,6 +165,18 @@ class FileWatcherHaiku : public FileWatcherImpl {
 	void run();
 
 	void process( const Message& message );
+
+	/// Scans the directories polled.
+	void poll();
+
+	/// Creates the generic watch of a directory, unless another one has its path now.
+	void createFallback( Directory* directory );
+
+	/// @return Whether an entry is a directory that is polled, or has one below.
+	bool holdsPolled( const Directory* directory, const std::string& name ) const;
+
+	/// Tells the generic watches the paths of their directories.
+	void relocateFallbacks();
 
 	void notify( const std::vector<Notification>& notifications );
 
@@ -163,7 +194,6 @@ class FileWatcherHaiku : public FileWatcherImpl {
 	RegistrationPtr pointerTo( const Registration* registration ) const;
 
 	/// Covers a directory, and what is below it in a recursive registration.
-	/// @return NULL if it could not be monitored.
 	Directory* cover( Registration* registration, const FileIdentity& node, Directory* parent,
 					  const std::string& name, const std::string& fixedPath );
 
@@ -179,7 +209,7 @@ class FileWatcherHaiku : public FileWatcherImpl {
 	void follow( Directory* directory, const std::string& name, Entry& entry,
 				 std::vector<Directory*>* pending );
 
-	/// Monitors a directory, without listing it.
+	/// Monitors a directory, or polls it if it cannot be, without listing it.
 	Directory* monitor( Registration* registration, const FileIdentity& node, Directory* parent,
 						const std::string& name, const std::string& fixedPath );
 

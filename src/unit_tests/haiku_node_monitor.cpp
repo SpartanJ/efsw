@@ -1,15 +1,16 @@
 #include "test_util.hpp"
 #include "utest.h"
 #include <efsw/FileSystem.hpp>
+#include <efsw/FileWatcherHaiku.hpp>
 
 #if EFSW_PLATFORM == EFSW_PLATFORM_HAIKU
 
 #include <Looper.h>
 #include <NodeMonitor.h>
-#include <atomic>
 #include <map>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 using namespace efsw_test;
 
@@ -30,10 +31,6 @@ struct AddListener : public TestListener {
 		TestListener::handleFileAction( id, directory, filename, action, oldFilename );
 	}
 
-	std::atomic<int> Missed{ 0 };
-
-	void handleMissedFileActions( efsw::WatchID, const std::string& ) override { ++Missed; }
-
 	std::string directoryOfAdd( const std::string& filename ) {
 		std::lock_guard<std::mutex> lock( DirectoriesLock );
 		return Directories[filename];
@@ -44,7 +41,7 @@ struct AddListener : public TestListener {
 // ahead of the messages it is handling: deterministically, what is otherwise a race.
 struct QueuedChanges {
 	std::string Root{ getTemporaryDirectory() + "_queued" };
-	efsw::FileWatcher Watcher;
+	efsw::FileWatcher Watcher{ false, 50 };
 	AddListener Listener;
 	efsw::WatchID Id{ 0 };
 
@@ -148,39 +145,108 @@ UTEST( HaikuNodeMonitor, DirectoryMovedIntoOneListedBelowIt ) {
 	EXPECT_TRUE( changes.reportsIn( "/first/sub/second", "two" ) );
 }
 
-// A registration only receives what happens after it was made, whatever is queued for another
-// one that watched its directory before. The thread that reads the messages is suspended, so that
-// they are still in its port when the registration is made. This is about entries only: the system
-// itself can send the changes of a file's stat later.
+namespace {
+
+// Watches a directory too, to know when the system has sent the messages of a change: it does so
+// from another thread, a moment after the change.
+struct SentMessages {
+	BLooper* Target;
+	port_id Port;
+
+	SentMessages( const std::string& directory ) {
+		// The port has the name of its looper, and is found by it: unique in the system.
+		const std::string name( "efsw sent " + std::to_string( getpid() ) );
+		Target = new BLooper( name.c_str() );
+		Port = find_port( name.c_str() );
+		Target->Unlock();
+		struct stat info;
+		stat( directory.c_str(), &info );
+		node_ref node;
+		node.device = info.st_dev;
+		node.node = info.st_ino;
+		watch_node( &node, B_WATCH_DIRECTORY, Target );
+	}
+
+	~SentMessages() {
+		stop_watching( Target );
+		Target->Lock();
+		Target->Quit();
+	}
+
+	/// Waits for that many messages. They are sent to every target before those of the next change.
+	bool wait( int count ) {
+		for ( ; count > 0; count-- ) {
+			char buffer[4096];
+			int32 code;
+			if ( read_port_etc( Port, &code, buffer, sizeof( buffer ), B_TIMEOUT, 2000000 ) < 0 )
+				return false;
+		}
+		return true;
+	}
+};
+
+} // namespace
+
+namespace {
+
+// Holds the thread that reads the messages at the next one, so that the others stay in the port.
+struct HeldReader : public efsw::FileWatcherHaiku {
+	std::mutex HoldLock;
+	std::condition_variable Released;
+	bool Held{ false };
+
+	HeldReader( efsw::FileWatcher* owner ) : FileWatcherHaiku( owner, 50 ) {}
+
+	void hold( bool held ) {
+		std::lock_guard<std::mutex> lock( HoldLock );
+		Held = held;
+		Released.notify_all();
+	}
+
+	void messageRead() override {
+		std::unique_lock<std::mutex> lock( HoldLock );
+		Released.wait( lock, [this] { return !Held; } );
+	}
+};
+
+} // namespace
+
+// A registration does not receive the changes queued for another one that watched its directory
+// before, even when they are still in the port. One that the system sends after the registration
+// was made, a moment after the change, is reported.
 UTEST( HaikuNodeMonitor, NewRegistrationIgnoresOlderChanges ) {
 	if ( useGeneric )
 		return;
-	QueuedChanges changes;
-	ASSERT_GT( changes.Id, 0 );
-	// Before watch(), the only thread besides this one.
-	std::vector<thread_id> threads;
-	thread_info info;
-	int32 cookie = 0;
-	while ( get_next_thread_info( B_CURRENT_TEAM, &cookie, &info ) == B_OK )
-		if ( info.thread != find_thread( NULL ) )
-			threads.push_back( info.thread );
-	ASSERT_EQ( 1u, threads.size() );
-	ASSERT_EQ( B_OK, suspend_thread( threads[0] ) );
-	do {
-		snooze( 1000 );
-		get_thread_info( threads[0], &info );
-	} while ( info.state != B_THREAD_SUSPENDED );
-	bool created = true;
-	for ( const char* name : { "/first", "/second", "/older" } )
-		created = createFile( changes.Root + name, "x" ) && created;
-	changes.Watcher.removeWatch( changes.Id );
-	changes.Id = changes.Watcher.addWatch( changes.Root, &changes.Listener, true );
-	resume_thread( threads[0] );
-	EXPECT_TRUE( created );
-	ASSERT_GT( changes.Id, 0 );
-	changes.Watcher.watch();
-	EXPECT_TRUE( waitForPending( changes.Listener, changes.Root ) );
-	EXPECT_EQ( -1, changes.Listener.indexOf( efsw::Actions::Add, "older" ) );
+	const std::string root = getTemporaryDirectory() + "_held";
+	removeDirectory( root );
+	ASSERT_TRUE( createDirectory( root ) );
+	{
+		TestListener older, newer;
+		efsw::FileWatcher owner( true );
+		HeldReader watcher( &owner );
+		ASSERT_TRUE( watcher.initOK() );
+		const efsw::WatchID first = watcher.addWatch( root, &older, true, {} );
+		ASSERT_GT( first, 0 );
+		watcher.hold( true );
+		bool created = true;
+		{
+			SentMessages sent( root );
+			for ( const char* name : { "/first", "/older", "/last" } )
+				created = createFile( root + name, "x" ) && created;
+			// With the message of the last one, those of the others were sent to the backend too.
+			created = sent.wait( 3 ) && created;
+		}
+		watcher.removeWatch( first );
+		const efsw::WatchID second = watcher.addWatch( root, &newer, true, {} );
+		watcher.hold( false );
+		EXPECT_TRUE( created );
+		EXPECT_GT( second, 0 );
+		watcher.watch();
+		EXPECT_TRUE( waitForPending( newer, root ) );
+		EXPECT_EQ( -1, newer.indexOf( efsw::Actions::Add, "older" ) );
+		EXPECT_EQ( 0u, older.getEventCount() );
+	}
+	removeDirectory( root );
 }
 
 // Each monitored directory of a move gets a copy of its message, and so does the entry.
@@ -243,60 +309,182 @@ UTEST( HaikuNodeMonitor, RaisesTheLimitOfMonitors ) {
 	EXPECT_TRUE( reported );
 }
 
-// Without monitors left, a registration fails as a whole, and one made before says that it misses
-// changes.
-UTEST( HaikuNodeMonitor, ReportsThatNoMonitorsAreLeft ) {
+namespace {
+
+// Uses up every node monitor the process may have, with nodes that do not exist: the hard limit
+// cannot be lowered.
+struct NoMonitorsLeft {
+	struct rlimit Original;
+	BLooper* Other;
+	status_t Status{ B_OK };
+
+	NoMonitorsLeft() : Other( new BLooper( "other monitors" ) ) {
+		Other->Run();
+		getrlimit( RLIMIT_NOVMON, &Original );
+		struct rlimit raised( Original );
+		raised.rlim_cur = raised.rlim_max;
+		setrlimit( RLIMIT_NOVMON, &raised );
+		struct stat info;
+		stat( "/boot", &info );
+		for ( rlim_t used = 0; Status == B_OK && used <= raised.rlim_max; used++ ) {
+			node_ref node;
+			node.device = info.st_dev;
+			node.node = ( static_cast<ino_t>( 1 ) << 40 ) + used;
+			Status = watch_node( &node, B_WATCH_DIRECTORY, Other );
+		}
+	}
+
+	~NoMonitorsLeft() { release(); }
+
+	void release() {
+		if ( NULL == Other )
+			return;
+		stop_watching( Other );
+		Other->Lock();
+		Other->Quit();
+		Other = NULL;
+		setrlimit( RLIMIT_NOVMON, &Original );
+	}
+};
+
+} // namespace
+
+// Without monitors left, a new registration is polled as a whole.
+UTEST( HaikuNodeMonitor, RegistrationWithoutMonitorsIsPolled ) {
 	if ( useGeneric )
 		return;
-	struct rlimit original;
-	ASSERT_EQ( 0, getrlimit( RLIMIT_NOVMON, &original ) );
-	const std::string tree = getTemporaryDirectory() + "_limited";
+	NoMonitorsLeft exhausted;
+	ASSERT_EQ( B_NO_MEMORY, exhausted.Status );
+	const std::string tree = getTemporaryDirectory() + "_polled";
 	removeDirectory( tree );
 	ASSERT_TRUE( createDirectory( tree ) );
-	for ( int i = 0; i < 20; i++ )
-		ASSERT_TRUE( createDirectory( tree + "/dir" + std::to_string( i ) ) );
-	QueuedChanges changes;
+	ASSERT_TRUE( createDirectory( tree + "/sub" ) );
+	{
+		AddListener listener;
+		efsw::FileWatcher watcher( false, 50 );
+		// The event thread already waits when there is something to poll.
+		watcher.watch();
+		const efsw::WatchID id = watcher.addWatch( tree, &listener, true );
+		ASSERT_GT( id, 0 );
+		EXPECT_EQ( efsw::Errors::FileRepeated, watcher.addWatch( tree, &listener, true ) );
+		EXPECT_TRUE( createFile( tree + "/sub/file", "x" ) );
+		EXPECT_TRUE( listener.waitForActions( efsw::Actions::Add, "file" ) );
+		EXPECT_TRUE( writeFile( tree + "/sub/file", "longer" ) );
+		EXPECT_TRUE( listener.waitForActions( efsw::Actions::Modified, "file" ) );
+		std::remove( ( tree + "/sub/file" ).c_str() );
+		EXPECT_TRUE( listener.waitForActions( efsw::Actions::Delete, "file" ) );
+		watcher.removeWatch( id );
+		EXPECT_EQ( 0u, watcher.directories().size() );
+	}
+	removeDirectory( tree );
+}
+
+// In a registration made before, only the new directories are polled. They move with the
+// directories that hold them, and new ones are monitored once there are monitors again.
+UTEST( HaikuNodeMonitor, NewDirectoriesWithoutMonitorsArePolled ) {
+	if ( useGeneric )
+		return;
+	QueuedChanges changes{ "/native" };
 	ASSERT_GT( changes.Id, 0 );
 	changes.Watcher.watch();
 	EXPECT_TRUE( waitForPending( changes.Listener, changes.Root ) );
-	EXPECT_EQ( 0, changes.Listener.Missed.load() );
+	{
+		NoMonitorsLeft exhausted;
+		ASSERT_EQ( B_NO_MEMORY, exhausted.Status );
+		EXPECT_TRUE( createDirectory( changes.Root + "/native/polled" ) );
+		EXPECT_TRUE( changes.Listener.waitForActions( efsw::Actions::Add, "polled" ) );
+		EXPECT_TRUE( changes.reportsIn( "/native/polled", "one" ) );
+		EXPECT_TRUE( createDirectory( changes.Root + "/native/polled/deep" ) );
+		EXPECT_TRUE( changes.Listener.waitForActions( efsw::Actions::Add, "deep" ) );
+		EXPECT_TRUE( changes.reportsIn( "/native/polled/deep", "two" ) );
 
-	// The hard limit cannot be lowered: uses up all it allows, with nodes that do not exist.
-	struct rlimit raised( original );
-	raised.rlim_cur = raised.rlim_max;
-	ASSERT_EQ( 0, setrlimit( RLIMIT_NOVMON, &raised ) );
-	struct stat info;
-	ASSERT_EQ( 0, stat( tree.c_str(), &info ) );
-	BLooper* other = new BLooper( "other monitors" );
-	other->Run();
-	status_t status = B_OK;
-	rlim_t used = 0;
-	for ( ; status == B_OK && used <= raised.rlim_max; used++ ) {
-		node_ref node;
-		node.device = info.st_dev;
-		node.node = ( static_cast<ino_t>( 1 ) << 40 ) + used;
-		status = watch_node( &node, B_WATCH_DIRECTORY, other );
+		changes.Listener.clearEvents();
+		EXPECT_TRUE( renameFile( changes.Root + "/native", changes.Root + "/renamed" ) );
+		EXPECT_TRUE( changes.Listener.waitForActions( efsw::Actions::Moved, "renamed" ) );
+		EXPECT_TRUE( changes.reportsIn( "/renamed/polled/deep", "three" ) );
+		EXPECT_TRUE( renameFile( changes.Root + "/renamed/polled", changes.Root + "/other" ) );
+		EXPECT_TRUE( waitForPending( changes.Listener, changes.Root ) );
+		EXPECT_TRUE( changes.reportsIn( "/other/deep", "four" ) );
+		// What it holds moved with it: neither deleted nor added again.
+		for ( const char* name : { "one", "two" } ) {
+			EXPECT_EQ( -1, changes.Listener.indexOf( efsw::Actions::Delete, name ) );
+			EXPECT_EQ( -1, changes.Listener.indexOf( efsw::Actions::Add, name ) );
+		}
+		EXPECT_TRUE( changes.reportsIn( "/renamed", "native" ) );
 	}
-
-	const efsw::WatchID failed = changes.Watcher.addWatch( tree, &changes.Listener, true );
-	renameFile( tree, changes.Root + "/tree" );
-	// Its marker is a directory too, reported although it has no monitor.
-	EXPECT_TRUE( waitForPending( changes.Listener, changes.Root ) );
-	const size_t registrations = changes.Watcher.directories().size();
-
-	stop_watching( other );
-	other->Lock();
-	other->Quit();
-	setrlimit( RLIMIT_NOVMON, &original );
-	removeDirectory( tree );
-	EXPECT_EQ( B_NO_MEMORY, status );
-	EXPECT_EQ( efsw::Errors::WatcherFailed, failed );
-	EXPECT_EQ( 1u, registrations );
-	EXPECT_LT( 0, changes.Listener.Missed.load() );
-	// It works again once there are.
 	EXPECT_TRUE( createDirectory( changes.Root + "/later" ) );
 	EXPECT_TRUE( waitForPending( changes.Listener, changes.Root ) );
 	EXPECT_TRUE( changes.reportsIn( "/later", "file" ) );
+}
+
+// A polled directory moves to another registration with a change not reported yet: a Moved would
+// hide it.
+UTEST( HaikuNodeMonitor, PolledDirectoryMovedToAnotherRegistrationIsDeletedAndAdded ) {
+	if ( useGeneric )
+		return;
+	const std::string root = getTemporaryDirectory() + "_between";
+	removeDirectory( root );
+	for ( const char* directory : { "", "/from", "/to" } )
+		ASSERT_TRUE( createDirectory( root + directory ) );
+	{
+		// So long that no scan comes between the change and the move.
+		efsw::FileWatcher watcher( false, 60000 );
+		AddListener from, to;
+		const std::vector<efsw::WatcherOption> options = {
+			{ efsw::Options::ReportCrossDirectoryMoves, 1 } };
+		ASSERT_GT( watcher.addWatch( root + "/from", &from, true, options ), 0 );
+		ASSERT_GT( watcher.addWatch( root + "/to", &to, true, options ), 0 );
+		watcher.watch();
+		{
+			NoMonitorsLeft exhausted;
+			ASSERT_EQ( B_NO_MEMORY, exhausted.Status );
+			ASSERT_TRUE( createDirectory( root + "/from/holder" ) );
+			EXPECT_TRUE( waitForPending( from, root + "/from" ) );
+		}
+		EXPECT_TRUE( createFile( root + "/from/holder/unreported", "x" ) );
+		EXPECT_TRUE( renameFile( root + "/from/holder", root + "/to/holder" ) );
+		EXPECT_TRUE( waitForPending( from, root + "/from" ) );
+		EXPECT_TRUE( waitForPending( to, root + "/to" ) );
+		EXPECT_NE( -1, from.indexOf( efsw::Actions::Delete, "holder" ) );
+		EXPECT_NE( -1, to.indexOf( efsw::Actions::Add, "holder" ) );
+		EXPECT_EQ( -1, to.indexOf( efsw::Actions::Moved, "holder" ) );
+	}
+	removeDirectory( root );
+}
+
+// A listener removes its registration from a callback of the polling.
+UTEST( HaikuNodeMonitor, PolledRegistrationRemovedFromItsCallback ) {
+	if ( useGeneric )
+		return;
+	struct RemovingListener : public TestListener {
+		efsw::FileWatcher* Watcher{ NULL };
+
+		void handleFileAction( efsw::WatchID id, const std::string& directory,
+							   const std::string& filename, efsw::Action action,
+							   const std::string& oldFilename = "" ) override {
+			Watcher->removeWatch( id );
+			TestListener::handleFileAction( id, directory, filename, action, oldFilename );
+		}
+	};
+	NoMonitorsLeft exhausted;
+	ASSERT_EQ( B_NO_MEMORY, exhausted.Status );
+	const std::string tree = getTemporaryDirectory() + "_polled";
+	removeDirectory( tree );
+	ASSERT_TRUE( createDirectory( tree ) );
+	{
+		RemovingListener listener;
+		efsw::FileWatcher watcher( false, 50 );
+		listener.Watcher = &watcher;
+		ASSERT_GT( watcher.addWatch( tree, &listener, true ), 0 );
+		EXPECT_TRUE( createFile( tree + "/one", "x" ) );
+		EXPECT_TRUE( createFile( tree + "/two", "x" ) );
+		watcher.watch();
+		EXPECT_TRUE( listener.waitForAnyAction( { efsw::Actions::Add }, "one" ) ||
+					 listener.waitForAnyAction( { efsw::Actions::Add }, "two" ) );
+		EXPECT_EQ( 0u, watcher.directories().size() );
+		EXPECT_EQ( 1u, listener.getEventCount() );
+	}
+	removeDirectory( tree );
 }
 
 #endif

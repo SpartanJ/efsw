@@ -51,7 +51,8 @@ FileWatcher::FileWatcher( bool useGenericFileWatcher, unsigned int pollingFreque
 	} else {
 		efDEBUG( "Using backend: %s\n", BACKEND_NAME );
 
-#if EFSW_PLATFORM == EFSW_PLATFORM_KQUEUE || EFSW_PLATFORM == EFSW_PLATFORM_GENERIC
+#if EFSW_PLATFORM == EFSW_PLATFORM_KQUEUE || EFSW_PLATFORM == EFSW_PLATFORM_HAIKU || \
+	EFSW_PLATFORM == EFSW_PLATFORM_GENERIC
 		mImpl = new FILEWATCHER_IMPL( this, pollingFrequencyMs );
 #else
 		mImpl = new FILEWATCHER_IMPL( this );

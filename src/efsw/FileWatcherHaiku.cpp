@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <dirent.h>
@@ -24,6 +25,7 @@
 #include <efsw/Debug.hpp>
 #include <efsw/FileSystem.hpp>
 #include <efsw/Lock.hpp>
+#include <efsw/WatcherGeneric.hpp>
 
 namespace efsw {
 
@@ -52,6 +54,7 @@ struct FileWatcherHaiku::Monitor {
 	/// Never runs: it only has the port where the kernel writes, which our thread reads. Running,
 	/// it would let the messages sent by its own team overtake the ones waiting in the port.
 	BLooper* Target;
+	FileWatcherHaiku& Owner;
 	port_id Port;
 	std::unique_ptr<Thread> Reader;
 	/// A volume is only released with everything else its target watches, so each has its own.
@@ -65,7 +68,8 @@ struct FileWatcherHaiku::Monitor {
 	Message LastEntryMessage;
 	bool Stopped;
 
-	Monitor() : Target( NULL ), Port( -1 ), LastEntryMessage(), Stopped( false ) {
+	Monitor( FileWatcherHaiku& owner ) :
+		Target( NULL ), Owner( owner ), Port( -1 ), LastEntryMessage(), Stopped( false ) {
 		// A looper names its port after itself, and that is the only way to it: the name must be
 		// unique in the system.
 		static std::atomic<unsigned int> count( 0 );
@@ -124,6 +128,7 @@ struct FileWatcherHaiku::Monitor {
 			} while ( read == B_INTERRUPTED );
 			if ( read < 0 || code == StopCode )
 				return;
+			Owner.messageRead();
 			if ( code == MarkCode ) {
 				Message message = Message();
 				message.What = Message::Mark;
@@ -175,18 +180,27 @@ struct FileWatcherHaiku::Monitor {
 		Arrived.notify_one();
 	}
 
-	bool pop( Message& message ) {
+	typedef std::chrono::steady_clock Clock;
+
+	enum Result { Popped, TimedOut, Finished };
+
+	/// @param deadline Until when to wait for a message; NULL to wait forever.
+	Result pop( Message& message, const Clock::time_point* deadline ) {
 		std::unique_lock<std::mutex> lock( Lock );
-		Arrived.wait( lock, [this] { return Stopped || !Messages.empty(); } );
+		auto ready = [this] { return Stopped || !Messages.empty(); };
+		if ( NULL == deadline )
+			Arrived.wait( lock, ready );
+		else if ( !Arrived.wait_until( lock, *deadline, ready ) )
+			return TimedOut;
 		if ( Stopped )
-			return false;
+			return Finished;
 		message = std::move( Messages.front() );
 		Messages.pop_front();
 		// The changes queued before the last entry message are not in the set, but one after it
 		// may have the same node: forgetting that only lets one more through.
 		if ( message.What == Message::Changed )
 			QueuedChanges.erase( message.Node );
-		return true;
+		return Popped;
 	}
 
 	void stop() {
@@ -229,7 +243,8 @@ struct FileWatcherHaiku::Monitor {
 		push( std::move( message ) );
 	}
 
-	/// Queues a mark behind every message sent so far.
+	/// Queues a mark behind every message received so far. The system sends its messages from a
+	/// thread of its own: one of a change made just before may still come after the mark.
 	bool mark( unsigned int number ) { return write( MarkCode, &number, sizeof( number ) ); }
 
 	/// Retries once with the largest limit of monitors allowed, when they run out.
@@ -306,12 +321,14 @@ std::string FileWatcherHaiku::Directory::path() const {
 	return result;
 }
 
-FileWatcherHaiku::FileWatcherHaiku( FileWatcher* parent ) :
+FileWatcherHaiku::FileWatcherHaiku( FileWatcher* parent, unsigned int pollingFreq ) :
 	FileWatcherImpl( parent ),
-	mMonitor( new Monitor() ),
+	mMonitor( new Monitor( *this ) ),
 	mLastWatchID( 0 ),
 	mLastMark( 0 ),
-	mCurrentMark( 0 ) {
+	mCurrentMark( 0 ),
+	mPollingFreq( pollingFreq ),
+	mPathsChanged( false ) {
 	mInitOK = mMonitor->Port >= 0;
 }
 
@@ -362,6 +379,7 @@ WatchID FileWatcherHaiku::addWatch( const std::string& directory, FileWatchListe
 	registration->Removed = false;
 	registration->HasLinks = false;
 	registration->Root = NULL;
+	registration->PollingOwner.reset( new Watcher( registration->ID, dir, watcher, recursive ) );
 	registration->Since = ++mLastMark;
 	mRegistrations[registration->ID] = registration;
 	// Messages about the same directory may be queued since another registration had it.
@@ -370,14 +388,7 @@ WatchID FileWatcherHaiku::addWatch( const std::string& directory, FileWatchListe
 		return Errors::Log::createLastError( Errors::WatcherFailed, dir );
 	}
 
-	registration->Root = cover( registration.get(), info.identity(), NULL, "", dir );
-	auto missed = std::find( mMissed.begin(), mMissed.end(), registration );
-	if ( NULL == registration->Root || missed != mMissed.end() ) {
-		if ( missed != mMissed.end() )
-			mMissed.erase( missed );
-		removeRegistration( registration );
-		return Errors::Log::createLastError( Errors::WatcherFailed, dir );
-	}
+	cover( registration.get(), info.identity(), NULL, "", dir );
 
 	Lock pathsLock( mRootPathsLock );
 	mRootPaths[registration->ID] = registration->Root->FixedPath;
@@ -400,7 +411,8 @@ Errors::Error FileWatcherHaiku::getWatchConflict( const std::string& directory,
 	const std::string added( resolved( directory ) );
 	for ( const auto& entry : mRegistrations ) {
 		// A deleted root does not occupy its path anymore.
-		if ( NULL == entry.second->Root || !entry.second->Root->Monitored )
+		if ( NULL == entry.second->Root ||
+			 ( !entry.second->Root->Monitored && !mPolled.count( entry.second->Root ) ) )
 			continue;
 		const std::string existing( resolved( entry.second->Root->FixedPath ) );
 		if ( existing == added )
@@ -473,10 +485,72 @@ bool FileWatcherHaiku::pathInWatches( const std::string& path ) {
 }
 
 void FileWatcherHaiku::run() {
+	typedef Monitor::Clock Clock;
+	const std::chrono::milliseconds interval( mPollingFreq );
+	Clock::time_point nextPoll;
+	bool polling = false;
 	Message message = Message();
-	while ( mMonitor->pop( message ) ) {
+	for ( ;; ) {
+		const Monitor::Result result = mMonitor->pop( message, polling ? &nextPoll : NULL );
+		if ( result == Monitor::Finished )
+			return;
+		// A registration added meanwhile is complete once its mark gets the lock: whether there is
+		// something to poll is known then.
 		Lock lock( mInitLock );
-		process( message );
+		if ( result == Monitor::Popped )
+			process( message );
+		if ( polling && Clock::now() >= nextPoll ) {
+			poll();
+			nextPoll = Clock::now() + interval;
+		}
+		if ( !polling )
+			nextPoll = Clock::now() + interval;
+		polling = !mPolled.empty();
+	}
+}
+
+void FileWatcherHaiku::poll() {
+	// A callback can remove registrations while this pass is scanning them.
+	std::vector<Watcher*>& scanned = mRetiring.beginPass();
+	for ( Directory* directory : mPolled ) {
+		// Moved, and the message that says so is still queued: another directory may have its
+		// path, and is not to be compared with it. One without parent does not get such messages.
+		if ( NULL != directory->Parent &&
+			 FileInfo( directory->path() ).identity() != directory->Node )
+			continue;
+		if ( NULL == directory->Fallback )
+			createFallback( directory );
+		scanned.push_back( directory->Fallback );
+	}
+	for ( Watcher* watch : scanned )
+		if ( mInitOK && !watch->Retired )
+			watch->watch();
+	mRetiring.endPass();
+}
+
+void FileWatcherHaiku::createFallback( Directory* directory ) {
+	const Registration* registration = directory->Owner;
+	const std::string path( directory->path() );
+	const FileInfo info( path );
+	// If nothing is there, what it holds is reported as added once it is found.
+	if ( NULL != directory->Parent && info.isDirectory() && info.identity() != directory->Node )
+		return;
+	directory->Fallback = new WatcherGeneric( registration->ID, path, registration->Listener, this,
+											  registration->Recursive );
+	directory->Fallback->SharedActionOwner =
+		NULL != directory->Parent ? registration->PollingOwner.get() : NULL;
+}
+
+void FileWatcherHaiku::relocateFallbacks() {
+	mPathsChanged = false;
+	for ( Directory* directory : mPolled ) {
+		if ( NULL == directory->Fallback )
+			continue;
+		directory->Fallback->SharedActionOwner =
+			NULL != directory->Parent ? directory->Owner->PollingOwner.get() : NULL;
+		const std::string path( directory->path() );
+		if ( directory->Fallback->Directory != path )
+			directory->Fallback->moveDirectory( path );
 	}
 }
 
@@ -499,6 +573,8 @@ void FileWatcherHaiku::process( const Message& message ) {
 			changed( message, notifications );
 			break;
 	}
+	if ( mPathsChanged )
+		relocateFallbacks();
 	notify( notifications );
 }
 
@@ -509,13 +585,6 @@ void FileWatcherHaiku::notify( const std::vector<Notification>& notifications ) 
 			notification.Target->Listener->handleFileAction(
 				notification.Target->ID, notification.Directory, notification.Filename,
 				notification.What, notification.OldFilename );
-	}
-	std::vector<RegistrationPtr> missed;
-	missed.swap( mMissed );
-	for ( const RegistrationPtr& registration : missed ) {
-		if ( mInitOK && !registration->Removed )
-			registration->Listener->handleMissedFileActions( registration->ID,
-															 registration->Root->path() );
 	}
 }
 
@@ -579,7 +648,12 @@ void FileWatcherHaiku::moved( const Message& message, std::vector<Notification>&
 		return;
 
 	// Every registration that covers the destination completes the move of one source at most, its
-	// own first. Between registrations, both must have opted in.
+	// own first. Between registrations, both must have opted in, and nothing in it may be polled:
+	// the changes that the next scan would report are not known to the destination, and a Moved
+	// would tell that it arrived as it was last reported.
+	std::vector<bool> polled;
+	for ( const Directory* source : sources )
+		polled.push_back( holdsPolled( source, message.FromName ) );
 	const size_t none = destinations.size();
 	std::vector<size_t> destinationOf( sources.size(), none );
 	std::vector<size_t> sourceOf( destinations.size(), sources.size() );
@@ -589,6 +663,7 @@ void FileWatcherHaiku::moved( const Message& message, std::vector<Notification>&
 				const Registration* from = sources[s]->Owner;
 				const Registration* to = destinations[d]->Owner;
 				if ( sourceOf[d] != sources.size() || ( pass == 0 ) != ( from == to ) ||
+					 ( from != to && polled[s] ) ||
 					 ( sources[s] != destinations[d] &&
 					   !( from->CrossDirectoryMoves && to->CrossDirectoryMoves ) ) )
 					continue;
@@ -647,6 +722,20 @@ void FileWatcherHaiku::moved( const Message& message, std::vector<Notification>&
 		release( pair.first, pair.second );
 }
 
+bool FileWatcherHaiku::holdsPolled( const Directory* directory, const std::string& name ) const {
+	if ( mPolled.empty() )
+		return false;
+	auto entry = directory->Entries.find( name );
+	if ( entry == directory->Entries.end() || !entry->second.IsDirectory ||
+		 NULL == entry->second.Covered )
+		return false;
+	for ( const Directory* polled : mPolled )
+		for ( const Directory* up = polled; NULL != up; up = up->Parent )
+			if ( up == entry->second.Covered )
+				return true;
+	return false;
+}
+
 void FileWatcherHaiku::changed( const Message& message, std::vector<Notification>& notifications ) {
 	auto found = mFiles.find( message.Node );
 	if ( found == mFiles.end() )
@@ -664,11 +753,9 @@ FileWatcherHaiku::Directory* FileWatcherHaiku::cover( Registration* registration
 													  const std::string& name,
 													  const std::string& fixedPath ) {
 	Directory* directory = monitor( registration, node, parent, name, fixedPath );
-	if ( NULL != directory ) {
-		if ( NULL == parent && NULL == registration->Root )
-			registration->Root = directory;
-		listTree( directory );
-	}
+	if ( NULL == parent && NULL == registration->Root )
+		registration->Root = directory;
+	listTree( directory );
 	return directory;
 }
 
@@ -676,23 +763,16 @@ FileWatcherHaiku::Directory* FileWatcherHaiku::monitor( Registration* registrati
 														const FileIdentity& node, Directory* parent,
 														const std::string& name,
 														const std::string& fixedPath ) {
-	std::vector<Directory*>& owners = mByNode[node];
-	if ( owners.empty() ) {
+	bool monitored = mByNode.find( node ) != mByNode.end();
+	if ( !monitored ) {
 		const bool newVolume = mVolumes.find( node.first ) == mVolumes.end();
-		bool watched = !newVolume || mMonitor->watchVolume( node.first );
-		if ( watched && !mMonitor->watchDirectory( node ) ) {
-			if ( newVolume )
+		if ( !newVolume || mMonitor->watchVolume( node.first ) ) {
+			monitored = mMonitor->watchDirectory( node );
+			if ( monitored )
+				++mVolumes[node.first];
+			else if ( newVolume )
 				mMonitor->unwatchVolume( node.first );
-			watched = false;
 		}
-		if ( !watched ) {
-			mByNode.erase( node );
-			const RegistrationPtr missed( pointerTo( registration ) );
-			if ( std::find( mMissed.begin(), mMissed.end(), missed ) == mMissed.end() )
-				mMissed.push_back( missed );
-			return NULL;
-		}
-		++mVolumes[node.first];
 	}
 
 	Directory* directory = new Directory();
@@ -701,10 +781,17 @@ FileWatcherHaiku::Directory* FileWatcherHaiku::monitor( Registration* registrati
 	directory->Parent = parent;
 	directory->Name = name;
 	directory->FixedPath = fixedPath;
-	directory->Monitored = true;
-	owners.push_back( directory );
+	directory->Monitored = monitored;
+	directory->Fallback = NULL;
 	registration->ByNode[node] = directory;
 	registration->All.insert( directory );
+	if ( monitored ) {
+		mByNode[node].push_back( directory );
+	} else {
+		efDEBUG( "Using a generic watcher for %s\n", directory->path().c_str() );
+		mPolled.insert( directory );
+		createFallback( directory );
+	}
 	return directory;
 }
 
@@ -718,6 +805,9 @@ void FileWatcherHaiku::listTree( Directory* directory ) {
 }
 
 void FileWatcherHaiku::list( Directory* directory, std::vector<Directory*>& pending ) {
+	// The generic watch lists what it polls.
+	if ( !directory->Monitored )
+		return;
 	const node_ref ref( Monitor::reference( directory->Node ) );
 	BDirectory native( &ref );
 	// Gone already: the message that says so is queued.
@@ -788,8 +878,6 @@ void FileWatcherHaiku::setEntry( Directory* directory, const std::string& name,
 		return;
 	Directory* added = monitor( registration, node, directory, name, "" );
 	entry.Covered = added;
-	if ( NULL == added )
-		return;
 	if ( NULL != pending )
 		pending->push_back( added );
 	else
@@ -817,8 +905,6 @@ void FileWatcherHaiku::follow( Directory* directory, const std::string& name, En
 	}
 	Directory* added = monitor( registration, info.identity(), NULL, "", target );
 	entry.Covered = added;
-	if ( NULL == added )
-		return;
 	if ( NULL != pending )
 		pending->push_back( added );
 	else
@@ -841,6 +927,7 @@ bool FileWatcherHaiku::attach( Directory* child, Directory* parent, const std::s
 	child->Parent = parent;
 	child->Name = name;
 	child->FixedPath.clear();
+	mPathsChanged = !mPolled.empty();
 	return true;
 }
 
@@ -937,6 +1024,7 @@ void FileWatcherHaiku::sweep( Registration* registration ) {
 		pair.first->Parent = NULL;
 		pair.first->Name.clear();
 		pair.first->FixedPath = pair.second;
+		mPathsChanged = !mPolled.empty();
 	}
 
 	std::vector<Directory*> gone;
@@ -949,6 +1037,12 @@ void FileWatcherHaiku::sweep( Registration* registration ) {
 
 void FileWatcherHaiku::destroy( Directory* directory ) {
 	stopMonitoring( directory );
+	if ( mPolled.erase( directory ) ) {
+		directory->Owner->ByNode.erase( directory->Node );
+		// Deleted later if this is one of its own callbacks.
+		if ( NULL != directory->Fallback )
+			mRetiring.release( directory->Fallback );
+	}
 	for ( const auto& entry : directory->Entries )
 		if ( !entry.second.IsDirectory )
 			forgetFile( entry.second.Node, directory, entry.first );
@@ -976,6 +1070,7 @@ void FileWatcherHaiku::stopMonitoring( Directory* directory ) {
 }
 
 void FileWatcherHaiku::moveFixedPaths( const std::string& oldPath, const std::string& newPath ) {
+	mPathsChanged = !mPolled.empty();
 	for ( const auto& entry : mRegistrations ) {
 		Registration* registration = entry.second.get();
 		auto relocate = [&]( Directory* directory ) {

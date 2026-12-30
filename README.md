@@ -171,8 +171,8 @@ Community has been kind and contributed the recipes for different popular packag
 ### Haiku (node monitor)
 
 * Recursive watching uses one node monitor per directory, and one more per volume. When they run
-  out, efsw raises the limit of the process (`RLIMIT_NOVMON`) to the largest one allowed. If that is
-  not enough, `addWatch()` fails, and registrations made before get `handleMissedFileActions()`.
+  out, efsw raises the limit of the process (`RLIMIT_NOVMON`) to the largest one allowed, 65536 by
+  default. The directories beyond that limit fall back to the generic watcher, with its limitations.
 * As on Linux, overlapping recursive registrations are rejected with `Errors::FileOverlapping`, and
   what a new or arriving directory already contains is not reported.
 * A file renamed over another one is reported as a `Delete` of that one and a `Moved`.
