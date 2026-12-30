@@ -496,10 +496,22 @@ Watcher* FileWatcherInotify::watcherContainsDirectory( std::string dir, WatchID 
 
 void FileWatcherInotify::renameWatchedDirectoriesLocked( const std::string& oldPath,
 														 const std::string& newPath ) {
+	// Another directory may have the old path by now, and roots and link targets registered in it
+	// before this is handled: they stay, with the watches below them.
+	std::unordered_map<WatcherInotify*, bool> stays;
+	auto isInAnother = [&]( WatcherInotify* watch ) {
+		while ( NULL != watch->Parent && !mFollowedLinks.count( watch ) )
+			watch = watch->Parent;
+		auto known = stays.find( watch );
+		if ( known != stays.end() )
+			return known->second;
+		return stays[watch] = -1 != String::strStartsWith( oldPath, watch->Directory ) &&
+							  FileInfo( watch->Directory ).identity() == watch->Identity;
+	};
 	std::vector<WatcherInotify*> tops;
 	for ( auto& native : mWatches ) {
 		for ( WatcherInotify* moved : native.second ) {
-			if ( -1 == String::strStartsWith( oldPath, moved->Directory ) )
+			if ( -1 == String::strStartsWith( oldPath, moved->Directory ) || isInAnother( moved ) )
 				continue;
 			unindexWatchLocked( moved );
 			if ( !mPendingCoverage.empty() && mPendingCoverage.count( moved ) )
@@ -547,6 +559,11 @@ std::string FileWatcherInotify::findMoved( const WatcherInotify* watch ) {
 		if ( entry.identity() == watch->Identity && isWatched( entry.Filepath ) )
 			return entry.Filepath;
 	return "";
+}
+
+bool FileWatcherInotify::isRegistered( WatchID registration ) {
+	Lock lock( mRealWatchesLock );
+	return mRealWatches.count( registration ) != 0;
 }
 
 void FileWatcherInotify::unwatchedMove( WatcherInotify* moved ) {
@@ -608,6 +625,10 @@ void FileWatcherInotify::unwatchedMove( WatcherInotify* moved ) {
 		// The link may lead to another directory by now.
 		if ( NULL != parent )
 			checkForNewWatcher( parent, link );
+		// Its synthetic events may have made the listener remove the registration, and maybe
+		// delete the listener.
+		if ( NULL != parent && !isRegistered( watch->ID ) )
+			continue;
 		if ( watch->Listener )
 			watch->Listener->handleMissedFileActions( watch->ID, watch->Directory );
 	}

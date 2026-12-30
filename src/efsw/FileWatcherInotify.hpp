@@ -139,7 +139,9 @@ class FileWatcherInotify : public FileWatcherImpl {
 	void ownersLocked( int wd, std::vector<WatcherInotify*>& owners ) const;
 
 	/// A watched directory moved: every logical watch at or below oldPath, whatever its
-	/// registration, now lives below newPath. mWatchesLock must be held.
+	/// registration, now lives below newPath. Not the roots and link targets that are still at
+	/// their path, in a directory that took oldPath since, nor the watches below them.
+	/// mWatchesLock must be held.
 	void renameWatchedDirectoriesLocked( const std::string& oldPath, const std::string& newPath );
 
 	/// A watched directory was moved. Its parent's watch tells where, but a root and the target of
@@ -148,6 +150,9 @@ class FileWatcherInotify : public FileWatcherImpl {
 	/// of the root ends, or the target is not watched anymore. So it goes for the roots and targets
 	/// inside it, and their listeners are told.
 	void unwatchedMove( WatcherInotify* moved );
+
+	/// @return Whether the registration was not removed, nor ended.
+	bool isRegistered( WatchID registration );
 
 	/// @return The path of a directory that is not at its watch's anymore, or an empty string.
 	std::string findMoved( const WatcherInotify* watch );
