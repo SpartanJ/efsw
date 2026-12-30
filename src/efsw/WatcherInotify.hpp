@@ -2,6 +2,7 @@
 #define EFSW_WATCHERINOTIFY_HPP
 
 #include <atomic>
+#include <cstdint>
 #include <efsw/FileInfo.hpp>
 #include <efsw/FileWatcherImpl.hpp>
 #include <vector>
@@ -23,9 +24,13 @@ class WatcherInotify : public Watcher {
 
 	FileInfo DirInfo;
 
-	/// Of a root: which directory it is, to find its path again when it is moved, and the path it
-	/// was added with.
+	/// Of a root and of the target of a followed link: which directory it is, to find its path
+	/// again when it is moved.
 	FileIdentity Identity;
+	/// Of those too: the end of the event queue when it was added, in the stream of everything
+	/// read. The events before it happened earlier.
+	uint64_t Since{ 0 };
+	/// Of a root: the path it was added with.
 	std::string AddedDirectory;
 	bool syntheticEvents{ false };
 	bool reportCrossDirectoryMoves{ false };

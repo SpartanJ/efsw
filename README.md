@@ -151,8 +151,9 @@ Community has been kind and contributed the recipes for different popular packag
   directory, and removing one of them keeps the others working.
 * A watched directory that is renamed is still watched, and reported at its new path. When it is
   moved to another directory that efsw does not watch, inotify does not tell where: the watch ends,
-  and `handleMissedFileActions()` is called. Neither is noticed when only a directory above it is
-  renamed or moved.
+  and `handleMissedFileActions()` is called. The same goes for the target of a followed link, whose
+  registration goes on without it. Neither is noticed when only a directory above it is renamed or
+  moved.
 
 ### Windows
 
