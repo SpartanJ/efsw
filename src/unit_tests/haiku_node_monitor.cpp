@@ -1,5 +1,6 @@
 #include "test_util.hpp"
 #include "utest.h"
+#include <efsw/FileInfo.hpp>
 #include <efsw/FileSystem.hpp>
 #include <efsw/FileWatcherHaiku.hpp>
 
@@ -7,6 +8,9 @@
 
 #include <Looper.h>
 #include <NodeMonitor.h>
+#include <atomic>
+#include <fcntl.h>
+#include <filesystem>
 #include <map>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -30,6 +34,10 @@ struct AddListener : public TestListener {
 		}
 		TestListener::handleFileAction( id, directory, filename, action, oldFilename );
 	}
+
+	std::atomic<int> Missed{ 0 };
+
+	void handleMissedFileActions( efsw::WatchID, const std::string& ) override { ++Missed; }
 
 	std::string directoryOfAdd( const std::string& filename ) {
 		std::lock_guard<std::mutex> lock( DirectoriesLock );
@@ -485,6 +493,261 @@ UTEST( HaikuNodeMonitor, PolledRegistrationRemovedFromItsCallback ) {
 		EXPECT_EQ( 1u, listener.getEventCount() );
 	}
 	removeDirectory( tree );
+}
+
+namespace {
+
+// "base/x/watched" is registered, and holds a relative link to a directory outside of it. What
+// "../../target" is depends on where the link is: "base/x/target" from "watched/a", and
+// "base/target" from "watched".
+struct RelativeLink {
+	std::string Base{ getTemporaryDirectory() + "_relative" };
+	std::string Watched{ Base + "/x/watched" };
+	AddListener Listener;
+	efsw::FileWatcher Watcher{ false, 50 };
+	efsw::WatchID Id{ 0 };
+
+	RelativeLink( std::initializer_list<const char*> directories, const char* link,
+				  const char* target ) {
+		removeDirectory( Base );
+		for ( const char* directory : { "", "/target", "/x", "/x/target", "/x/watched" } )
+			createDirectory( Base + directory );
+		for ( const char* directory : directories )
+			createDirectory( Watched + directory );
+		std::filesystem::create_directory_symlink( target, Watched + link );
+		Watcher.followSymlinks( true );
+		Watcher.allowOutOfScopeLinks( true );
+		Id = Watcher.addWatch( Watched, &Listener, true );
+		Watcher.watch();
+	}
+
+	~RelativeLink() {
+		Watcher.removeWatch( Id );
+		removeDirectory( Base );
+	}
+
+	bool reports( const std::string& directory, const std::string& name ) {
+		return createFile( Base + directory + "/" + name, "x" ) &&
+			   Listener.waitForActions( efsw::Actions::Add, name ) &&
+			   efsw::FileInfo( Listener.directoryOfAdd( name ) ).identity() ==
+				   efsw::FileInfo( Base + directory ).identity();
+	}
+
+	bool ignores( const std::string& directory, const std::string& name ) {
+		return createFile( Base + directory + "/" + name, "x" ) &&
+			   waitForPending( Listener, Watched ) && waitForPending( Listener, Watched ) &&
+			   Listener.indexOf( efsw::Actions::Add, name ) == -1;
+	}
+};
+
+// Leaves the process without file descriptors.
+struct NoDescriptorsLeft {
+	std::vector<int> Taken;
+
+	NoDescriptorsLeft() {
+		for ( int fd = open( "/", O_RDONLY ); fd >= 0; fd = dup( Taken[0] ) )
+			Taken.push_back( fd );
+	}
+
+	~NoDescriptorsLeft() { release(); }
+
+	void release() {
+		for ( int fd : Taken )
+			close( fd );
+		Taken.clear();
+	}
+};
+
+} // namespace
+
+// A relative link that is moved can lead to another directory: that one is followed from then on.
+UTEST( HaikuNodeMonitor, RelativeLinkIsFollowedToWhereItLeadsOnceMoved ) {
+	if ( useGeneric )
+		return;
+	RelativeLink link( { "/a" }, "/a/link", "../../target" );
+	ASSERT_GT( link.Id, 0 );
+	ASSERT_TRUE( link.reports( "/x/target", "before" ) );
+	ASSERT_TRUE( renameFile( link.Watched + "/a/link", link.Watched + "/link" ) );
+	EXPECT_TRUE( waitForPending( link.Listener, link.Watched ) );
+	EXPECT_TRUE( link.reports( "/target", "after" ) );
+	EXPECT_TRUE( link.ignores( "/x/target", "old" ) );
+}
+
+// So can one in a directory that is moved.
+UTEST( HaikuNodeMonitor, RelativeLinkIsFollowedToWhereItLeadsOnceItsDirectoryMoved ) {
+	if ( useGeneric )
+		return;
+	RelativeLink link( { "/a", "/a/holder", "/a/holder/sub" }, "/a/holder/sub/link",
+					   "../../../../target" );
+	ASSERT_GT( link.Id, 0 );
+	ASSERT_TRUE( link.reports( "/x/target", "before" ) );
+	ASSERT_TRUE( renameFile( link.Watched + "/a/holder", link.Watched + "/holder" ) );
+	EXPECT_TRUE( waitForPending( link.Listener, link.Watched ) );
+	EXPECT_TRUE( link.reports( "/target", "after" ) );
+	EXPECT_TRUE( link.ignores( "/x/target", "old" ) );
+}
+
+// And one in a root that is moved, where nothing else is watched.
+UTEST( HaikuNodeMonitor, RelativeLinkIsFollowedToWhereItLeadsOnceTheRootMoved ) {
+	if ( useGeneric )
+		return;
+	RelativeLink link( {}, "/link", "../target" );
+	ASSERT_GT( link.Id, 0 );
+	ASSERT_TRUE( link.reports( "/x/target", "before" ) );
+	ASSERT_TRUE( renameFile( link.Watched, link.Base + "/watched" ) );
+	link.Watched = link.Base + "/watched";
+	EXPECT_TRUE( waitForPending( link.Listener, link.Watched ) );
+	EXPECT_TRUE( link.reports( "/target", "after" ) );
+	EXPECT_TRUE( link.ignores( "/x/target", "old" ) );
+}
+
+// One that led nowhere can lead somewhere once moved, and the other way around.
+UTEST( HaikuNodeMonitor, RelativeLinkIsFollowedOnlyWhileItLeadsSomewhere ) {
+	if ( useGeneric )
+		return;
+	RelativeLink link( { "/a", "/a/b" }, "/a/b/link", "../../target" );
+	ASSERT_GT( link.Id, 0 );
+	ASSERT_TRUE( renameFile( link.Watched + "/a/b/link", link.Watched + "/a/link" ) );
+	EXPECT_TRUE( waitForPending( link.Listener, link.Watched ) );
+	EXPECT_TRUE( link.reports( "/x/target", "somewhere" ) );
+	ASSERT_TRUE( renameFile( link.Watched + "/a/link", link.Watched + "/a/b/link" ) );
+	EXPECT_TRUE( waitForPending( link.Listener, link.Watched ) );
+	EXPECT_TRUE( link.ignores( "/x/target", "nowhere" ) );
+}
+
+// A new directory that cannot be read, here without file descriptors, is not covered: said.
+UTEST( HaikuNodeMonitor, ReportsThatADirectoryCannotBeDiscovered ) {
+	if ( useGeneric )
+		return;
+	const std::string arriving = getTemporaryDirectory() + "_arriving";
+	removeDirectory( arriving );
+	ASSERT_TRUE( createDirectory( arriving ) );
+	ASSERT_TRUE( createDirectory( arriving + "/sub" ) );
+	QueuedChanges changes;
+	ASSERT_GT( changes.Id, 0 );
+	changes.Watcher.watch();
+	EXPECT_TRUE( waitForPending( changes.Listener, changes.Root ) );
+	EXPECT_EQ( 0, changes.Listener.Missed.load() );
+	{
+		NoDescriptorsLeft exhausted;
+		EXPECT_TRUE( renameFile( arriving, changes.Root + "/arrived" ) );
+		EXPECT_TRUE( waitForPending( changes.Listener, changes.Root ) );
+		EXPECT_TRUE( waitForPending( changes.Listener, changes.Root ) );
+	}
+	EXPECT_LT( 0, changes.Listener.Missed.load() );
+	// The directory itself is known to be one, and its entries are reported.
+	EXPECT_TRUE( changes.reportsIn( "/arrived", "file" ) );
+}
+
+// The same for the tree of a new registration, once it is watched.
+UTEST( HaikuNodeMonitor, ReportsThatARegistrationCannotBeDiscovered ) {
+	if ( useGeneric )
+		return;
+	const std::string tree = getTemporaryDirectory() + "_undiscovered";
+	removeDirectory( tree );
+	ASSERT_TRUE( createDirectory( tree ) );
+	ASSERT_TRUE( createDirectory( tree + "/sub" ) );
+	{
+		AddListener listener;
+		efsw::FileWatcher watcher( false, 50 );
+		efsw::WatchID id;
+		{
+			NoDescriptorsLeft exhausted;
+			id = watcher.addWatch( tree, &listener, true );
+		}
+		watcher.watch();
+		if ( id > 0 ) {
+			EXPECT_TRUE( waitForPending( listener, tree ) );
+			EXPECT_EQ( 1, listener.Missed.load() );
+		}
+	}
+	removeDirectory( tree );
+}
+
+// Directories that are gone when they are looked at are not a failure.
+UTEST( HaikuNodeMonitor, DeletedDirectoriesAreNotMissed ) {
+	if ( useGeneric )
+		return;
+	QueuedChanges changes{ "/kept" };
+	ASSERT_GT( changes.Id, 0 );
+	for ( int i = 0; i < 20; i++ ) {
+		const std::string directory( changes.Root + "/kept/dir" + std::to_string( i ) );
+		ASSERT_TRUE( createDirectory( directory ) );
+		ASSERT_TRUE( createDirectory( directory + "/sub" ) );
+		removeDirectory( directory );
+	}
+	changes.Watcher.watch();
+	EXPECT_TRUE( waitForPending( changes.Listener, changes.Root ) );
+	EXPECT_EQ( 0, changes.Listener.Missed.load() );
+}
+
+// The root of a registration is renamed, and nothing watches the directory that holds it: its
+// changes are reported where it is.
+UTEST( HaikuNodeMonitor, RenamedRootIsReportedAtItsNewPath ) {
+	if ( useGeneric )
+		return;
+	const std::string base = getTemporaryDirectory() + "_renamed";
+	removeDirectory( base );
+	for ( const char* directory : { "", "/root", "/root/sub", "/other" } )
+		ASSERT_TRUE( createDirectory( base + directory ) );
+	{
+		AddListener listener;
+		efsw::FileWatcher watcher( false, 50 );
+		ASSERT_GT( watcher.addWatch( base + "/root", &listener, true ), 0 );
+		watcher.watch();
+		ASSERT_TRUE( renameFile( base + "/root", base + "/other/renamed" ) );
+		EXPECT_TRUE( waitForPending( listener, base + "/other/renamed" ) );
+		EXPECT_TRUE( createFile( base + "/other/renamed/sub/file", "x" ) );
+		EXPECT_TRUE( listener.waitForActions( efsw::Actions::Add, "file" ) );
+		const std::string expected( base + "/other/renamed/sub/" );
+		const std::string reported( listener.directoryOfAdd( "file" ) );
+		EXPECT_STREQ( expected.c_str(), reported.c_str() );
+		// Another one can take its old path.
+		ASSERT_TRUE( createDirectory( base + "/root" ) );
+		const efsw::WatchID second = watcher.addWatch( base + "/root", &listener, true );
+		EXPECT_GT( second, 0 );
+		watcher.removeWatch( second );
+		// It can still be removed by the path it was added with.
+		watcher.removeWatch( base + "/root" );
+		EXPECT_EQ( 0u, watcher.directories().size() );
+	}
+	removeDirectory( base );
+}
+
+// The root of a registration leaves the tree of another one: only the source is covered.
+UTEST( HaikuNodeMonitor, RootMovedOutOfAnotherRegistrationIsReportedAtItsNewPath ) {
+	if ( useGeneric )
+		return;
+	const std::string base = getTemporaryDirectory() + "_left";
+	removeDirectory( base );
+	for ( const char* directory : { "", "/outer", "/outer/holder", "/outer/holder/root" } )
+		ASSERT_TRUE( createDirectory( base + directory ) );
+	{
+		AddListener outer, inner;
+		efsw::FileWatcher watcher( false, 50 );
+		ASSERT_GT( watcher.addWatch( base + "/outer", &outer, false ), 0 );
+		ASSERT_GT( watcher.addWatch( base + "/outer/holder/root", &inner, true ), 0 );
+		watcher.watch();
+		ASSERT_TRUE( renameFile( base + "/outer/holder", base + "/away" ) );
+		EXPECT_TRUE( outer.waitForActions( efsw::Actions::Delete, "holder" ) );
+		EXPECT_TRUE( createFile( base + "/away/root/file", "x" ) );
+		EXPECT_TRUE( inner.waitForActions( efsw::Actions::Add, "file" ) );
+		const std::string expected( base + "/away/root/" );
+		const std::string reported( inner.directoryOfAdd( "file" ) );
+		EXPECT_STREQ( expected.c_str(), reported.c_str() );
+	}
+	removeDirectory( base );
+}
+
+// The same for the target of a followed link.
+UTEST( HaikuNodeMonitor, RenamedLinkTargetIsReportedAtItsNewPath ) {
+	if ( useGeneric )
+		return;
+	RelativeLink link( { "/a" }, "/a/link", "../../target" );
+	ASSERT_GT( link.Id, 0 );
+	ASSERT_TRUE( link.reports( "/x/target", "before" ) );
+	ASSERT_TRUE( renameFile( link.Base + "/x/target", link.Base + "/x/renamed" ) );
+	EXPECT_TRUE( link.reports( "/x/renamed", "after" ) );
 }
 
 #endif

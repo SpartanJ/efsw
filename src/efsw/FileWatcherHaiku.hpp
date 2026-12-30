@@ -77,6 +77,8 @@ class FileWatcherHaiku : public FileWatcherImpl {
 	struct Entry {
 		FileIdentity Node;
 		bool IsDirectory;
+		/// A link to be followed, whose target depends on where it is.
+		bool RelativeLink;
 		/// The covered directory it is, or that it links to.
 		Directory* Covered;
 	};
@@ -142,6 +144,7 @@ class FileWatcherHaiku : public FileWatcherImpl {
 	/// The directory entries of each file.
 	typedef std::pair<Directory*, std::string> FileEntry;
 	std::unordered_map<FileIdentity, std::vector<FileEntry>, IdentityHash> mFiles;
+	typedef std::vector<FileEntry> LinkEntries;
 	/// Monitored directories of each volume.
 	std::map<Uint64, size_t> mVolumes;
 	WatchID mLastWatchID;
@@ -151,6 +154,8 @@ class FileWatcherHaiku : public FileWatcherImpl {
 	/// say where it is.
 	std::unordered_set<Directory*> mPolled;
 	RetiringWatches mRetiring;
+	/// The registrations to tell that some directory could not be read.
+	std::vector<RegistrationPtr> mMissed;
 	unsigned int mPollingFreq;
 	/// Some covered directory has another path since the generic watches were told theirs.
 	bool mPathsChanged;
@@ -179,6 +184,9 @@ class FileWatcherHaiku : public FileWatcherImpl {
 	void relocateFallbacks();
 
 	void notify( const std::vector<Notification>& notifications );
+
+	/// Some directory could not be read: its registration is told on the event thread.
+	void missed( const Directory* directory );
 
 	void created( const Message& message, std::vector<Notification>& notifications );
 
@@ -236,7 +244,23 @@ class FileWatcherHaiku : public FileWatcherImpl {
 	void stopMonitoring( Directory* directory );
 
 	/// A directory moved: roots and link targets inside it have a new path.
-	void moveFixedPaths( const std::string& oldPath, const std::string& newPath );
+	/// @param relocated Where to append those that do.
+	void moveFixedPaths( const std::string& oldPath, const std::string& newPath,
+						 std::vector<Directory*>& relocated );
+
+	/// A directory moved, from or to one that is not covered: the system is asked for the path of
+	/// the roots and link targets that are not in theirs.
+	/// @param name The name the directory has now.
+	void findFixedPaths( const std::string& name, std::vector<Directory*>& relocated );
+
+	void relocateFixed( const std::function<std::string( const Directory* )>& locate,
+						std::vector<Directory*>& relocated );
+
+	/// @return The relative links in a directory and in those inside it.
+	LinkEntries relativeLinksBelow( Directory* directory ) const;
+
+	/// Follows relative links to where they lead now, if that is another directory.
+	void followAgain( Registration* registration, const LinkEntries& links );
 
 	void removeRegistration( const RegistrationPtr& registration );
 

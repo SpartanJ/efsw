@@ -176,6 +176,10 @@ Community has been kind and contributed the recipes for different popular packag
 * As on Linux, overlapping recursive registrations are rejected with `Errors::FileOverlapping`, and
   what a new or arriving directory already contains is not reported.
 * A file renamed over another one is reported as a `Delete` of that one and a `Moved`.
+* A watched directory that is renamed or moved, or the target of a followed link, is still watched,
+  and reported at its new path. This is not noticed when only a directory above it is renamed.
+* When a directory cannot be read, as without permission or file descriptors left, what is below it
+  may not be watched: `handleMissedFileActions()` is called.
 * The system does not tell when it drops messages of the node monitor, so efsw cannot report it.
 
 ### kqueue (FreeBSD/BSD and macOS)

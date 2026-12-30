@@ -3,11 +3,13 @@
 #if EFSW_PLATFORM == EFSW_PLATFORM_HAIKU
 
 #include <Directory.h>
+#include <Entry.h>
 #include <Handler.h>
 #include <Looper.h>
 #include <Message.h>
 #include <NodeMonitor.h>
 #include <OS.h>
+#include <Path.h>
 
 #include <algorithm>
 #include <atomic>
@@ -15,6 +17,7 @@
 #include <condition_variable>
 #include <deque>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mutex>
 #include <string.h>
@@ -303,9 +306,31 @@ struct FileWatcherHaiku::Monitor {
 	}
 };
 
+/// @return Whether a directory could not be opened because it is not there anymore. It is busy
+/// while it is being deleted, and only then.
+static bool isGone( status_t status ) {
+	return status == B_BUSY || status == B_BAD_DATA || status == B_BAD_VALUE ||
+		   status == B_ENTRY_NOT_FOUND;
+}
+
+/// One that cannot be opened, as without file descriptors left, is a directory too: a file is
+/// always told apart.
 static bool isDirectoryNode( const FileIdentity& node ) {
 	const node_ref ref = { static_cast<dev_t>( node.first ), static_cast<ino_t>( node.second ) };
-	return BDirectory( &ref ).InitCheck() == B_OK;
+	const status_t status = BDirectory( &ref ).InitCheck();
+	return status != B_NOT_A_DIRECTORY && !isGone( status );
+}
+
+/// @return Where a directory is now, with a final separator; empty if that cannot be told.
+static std::string currentPath( const FileIdentity& node ) {
+	const node_ref ref = { static_cast<dev_t>( node.first ), static_cast<ino_t>( node.second ) };
+	BEntry entry;
+	BPath path;
+	if ( BDirectory( &ref ).GetEntry( &entry ) != B_OK || entry.GetPath( &path ) != B_OK )
+		return "";
+	std::string result( path.Path() );
+	FileSystem::dirAddSlashAtEnd( result );
+	return result;
 }
 
 std::string FileWatcherHaiku::Directory::path() const {
@@ -436,6 +461,13 @@ void FileWatcherHaiku::removeWatch( const std::string& directory ) {
 			return;
 		}
 	}
+	// One that was moved is also known by the path it was added with.
+	for ( const auto& entry : mRegistrations ) {
+		if ( entry.second->PollingOwner->Directory == dir ) {
+			removeRegistration( RegistrationPtr( entry.second ) );
+			return;
+		}
+	}
 }
 
 void FileWatcherHaiku::removeWatch( WatchID watchid ) {
@@ -559,7 +591,7 @@ void FileWatcherHaiku::process( const Message& message ) {
 	switch ( message.What ) {
 		case Message::Mark:
 			mCurrentMark = message.Number;
-			return;
+			break;
 		case Message::Created:
 			created( message, notifications );
 			break;
@@ -586,6 +618,20 @@ void FileWatcherHaiku::notify( const std::vector<Notification>& notifications ) 
 				notification.Target->ID, notification.Directory, notification.Filename,
 				notification.What, notification.OldFilename );
 	}
+	std::vector<RegistrationPtr> missed;
+	missed.swap( mMissed );
+	for ( const RegistrationPtr& registration : missed ) {
+		if ( mInitOK && !registration->Removed )
+			registration->Listener->handleMissedFileActions( registration->ID,
+															 registration->Root->path() );
+	}
+}
+
+void FileWatcherHaiku::missed( const Directory* directory ) {
+	efDEBUG( "Could not read %s\n", directory->path().c_str() );
+	const RegistrationPtr registration( pointerTo( directory->Owner ) );
+	if ( std::find( mMissed.begin(), mMissed.end(), registration ) == mMissed.end() )
+		mMissed.push_back( registration );
 }
 
 FileWatcherHaiku::RegistrationPtr
@@ -644,8 +690,6 @@ void FileWatcherHaiku::removed( const Message& message, std::vector<Notification
 void FileWatcherHaiku::moved( const Message& message, std::vector<Notification>& notifications ) {
 	const std::vector<Directory*> sources( covering( message.From ) );
 	const std::vector<Directory*> destinations( covering( message.To ) );
-	if ( sources.empty() && destinations.empty() )
-		return;
 
 	// Every registration that covers the destination completes the move of one source at most, its
 	// own first. Between registrations, both must have opted in, and nothing in it may be polled:
@@ -693,21 +737,28 @@ void FileWatcherHaiku::moved( const Message& message, std::vector<Notification>&
 	}
 	// One that is deleted by now is still known as a directory where it was.
 	directory = directory || isDirectoryNode( message.Node );
+	std::vector<Directory*> relocated;
 	if ( directory && !sources.empty() && !destinations.empty() )
 		moveFixedPaths( oldDirectories[0] + message.FromName + "/",
-						destinations[0]->path() + message.Name + "/" );
+						destinations[0]->path() + message.Name + "/", relocated );
+	else if ( directory )
+		findFixedPaths( message.Name, relocated );
 
 	// The destinations first: what a source also covers stays monitored meanwhile.
 	for ( size_t d = 0; d < destinations.size(); ++d ) {
 		Directory* destination = destinations[d];
-		// Followed links keep the target they have.
-		Directory* target = NULL;
-		for ( auto& pair : left )
-			if ( pair.first->Owner == destination->Owner && !directory )
-				target = pair.second.Covered;
-		setEntry( destination, message.Name, message.Node, directory, !directory && !target, NULL );
-		if ( NULL != target )
-			destination->Entries[message.Name].Covered = target;
+		// Followed links keep the target they have, unless they are found to lead elsewhere below.
+		const Entry* link = NULL;
+		for ( const auto& pair : left )
+			if ( pair.first->Owner == destination->Owner && !directory &&
+				 NULL != pair.second.Covered )
+				link = &pair.second;
+		setEntry( destination, message.Name, message.Node, directory, !directory && !link, NULL );
+		if ( NULL != link ) {
+			Entry& entry = destination->Entries[message.Name];
+			entry.Covered = link->Covered;
+			entry.RelativeLink = link->RelativeLink;
+		}
 
 		std::string oldName;
 		if ( sourceOf[d] != sources.size() )
@@ -718,8 +769,74 @@ void FileWatcherHaiku::moved( const Message& message, std::vector<Notification>&
 			pointerTo( destination->Owner ), destination->path(), message.Name,
 			sourceOf[d] == sources.size() ? Actions::Add : Actions::Moved, oldName } );
 	}
+	std::vector<Registration*> owners;
+	for ( const Directory* destination : destinations )
+		owners.push_back( destination->Owner );
+	std::vector<Registration*> relocatedOwners;
+	for ( const Directory* fixed : relocated )
+		relocatedOwners.push_back( fixed->Owner );
 	for ( const auto& pair : left )
 		release( pair.first, pair.second );
+
+	// Relative links lead elsewhere from another place. Following them again may release others.
+	for ( size_t d = 0; d < destinations.size(); ++d ) {
+		if ( !owners[d]->All.count( destinations[d] ) )
+			continue;
+		auto entry = destinations[d]->Entries.find( message.Name );
+		if ( entry == destinations[d]->Entries.end() || entry->second.Node != message.Node )
+			continue;
+		if ( !directory )
+			followAgain( owners[d], LinkEntries( 1, FileEntry( destinations[d], message.Name ) ) );
+		else if ( NULL != entry->second.Covered )
+			followAgain( owners[d], relativeLinksBelow( entry->second.Covered ) );
+	}
+	for ( size_t f = 0; f < relocated.size(); ++f )
+		if ( relocatedOwners[f]->All.count( relocated[f] ) )
+			followAgain( relocatedOwners[f], relativeLinksBelow( relocated[f] ) );
+}
+
+FileWatcherHaiku::LinkEntries FileWatcherHaiku::relativeLinksBelow( Directory* directory ) const {
+	LinkEntries links;
+	if ( !mFileWatcher->followSymlinks() )
+		return links;
+	std::vector<Directory*> below( 1, directory );
+	std::unordered_set<Directory*> reached( below.begin(), below.end() );
+	for ( size_t i = 0; i < below.size(); ++i ) {
+		for ( const auto& child : below[i]->Entries ) {
+			if ( child.second.RelativeLink )
+				links.push_back( FileEntry( below[i], child.first ) );
+			else if ( child.second.IsDirectory && NULL != child.second.Covered &&
+					  reached.insert( child.second.Covered ).second )
+				below.push_back( child.second.Covered );
+		}
+	}
+	return links;
+}
+
+void FileWatcherHaiku::followAgain( Registration* registration, const LinkEntries& links ) {
+	bool left = false;
+	for ( const FileEntry& link : links ) {
+		// Listing the target of another one can release a directory.
+		if ( !registration->All.count( link.first ) )
+			continue;
+		auto found = link.first->Entries.find( link.second );
+		if ( found == link.first->Entries.end() || !found->second.RelativeLink )
+			continue;
+		Entry& entry = found->second;
+		const std::string path( link.first->path() + link.second );
+		// Moved again or deleted: the message that says so is queued.
+		if ( FileInfo( path, true ).identity() != entry.Node )
+			continue;
+		if ( NULL != entry.Covered ) {
+			if ( FileInfo( path ).identity() == entry.Covered->Node )
+				continue;
+			entry.Covered = NULL;
+			left = true;
+		}
+		follow( link.first, link.second, entry, NULL );
+	}
+	if ( left )
+		sweep( registration );
 }
 
 bool FileWatcherHaiku::holdsPolled( const Directory* directory, const std::string& name ) const {
@@ -810,23 +927,38 @@ void FileWatcherHaiku::list( Directory* directory, std::vector<Directory*>& pend
 		return;
 	const node_ref ref( Monitor::reference( directory->Node ) );
 	BDirectory native( &ref );
-	// Gone already: the message that says so is queued.
-	if ( native.InitCheck() != B_OK )
+	if ( native.InitCheck() != B_OK ) {
+		// If it is gone already, the message that says so is queued.
+		if ( !isGone( native.InitCheck() ) )
+			missed( directory );
 		return;
+	}
 	const int fd = native.Dup();
 	DIR* stream = fd < 0 ? NULL : fdopendir( fd );
 	if ( NULL == stream ) {
 		if ( fd >= 0 )
 			close( fd );
+		missed( directory );
 		return;
 	}
 	rewinddir( stream );
-	while ( struct dirent* entry = readdir( stream ) ) {
+	for ( ;; ) {
+		errno = 0;
+		struct dirent* entry = readdir( stream );
+		if ( NULL == entry ) {
+			if ( errno != 0 && !isGone( errno ) )
+				missed( directory );
+			break;
+		}
 		const std::string name( entry->d_name );
 		struct stat info;
-		if ( name == "." || name == ".." ||
-			 fstatat( dirfd( stream ), entry->d_name, &info, AT_SYMLINK_NOFOLLOW ) != 0 )
+		if ( name == "." || name == ".." )
 			continue;
+		if ( fstatat( dirfd( stream ), entry->d_name, &info, AT_SYMLINK_NOFOLLOW ) != 0 ) {
+			if ( !isGone( errno ) )
+				missed( directory );
+			continue;
+		}
 		setEntry( directory, name, Monitor::identity( info.st_dev, info.st_ino ),
 				  S_ISDIR( info.st_mode ), S_ISLNK( info.st_mode ), &pending );
 	}
@@ -852,6 +984,7 @@ void FileWatcherHaiku::setEntry( Directory* directory, const std::string& name,
 	Entry& entry = directory->Entries[name];
 	entry.Node = node;
 	entry.IsDirectory = isDirectory;
+	entry.RelativeLink = false;
 	entry.Covered = NULL;
 	if ( !isDirectory )
 		mFiles[node].push_back( FileEntry( directory, name ) );
@@ -888,8 +1021,11 @@ void FileWatcherHaiku::follow( Directory* directory, const std::string& name, En
 							   std::vector<Directory*>* pending ) {
 	if ( !mFileWatcher->followSymlinks() )
 		return;
+	const std::string path( directory->path() + name );
+	char first;
+	entry.RelativeLink = readlink( path.c_str(), &first, 1 ) == 1 && first != '/';
 	std::string curPath;
-	const std::string target( FileSystem::getLinkRealPath( directory->path() + name, curPath ) );
+	const std::string target( FileSystem::getLinkRealPath( path, curPath ) );
 	if ( target.empty() || !linkAllowed( curPath, target ) || pathInWatches( target ) )
 		return;
 	const FileInfo info( target );
@@ -1069,14 +1205,49 @@ void FileWatcherHaiku::stopMonitoring( Directory* directory ) {
 	}
 }
 
-void FileWatcherHaiku::moveFixedPaths( const std::string& oldPath, const std::string& newPath ) {
-	mPathsChanged = !mPolled.empty();
+void FileWatcherHaiku::moveFixedPaths( const std::string& oldPath, const std::string& newPath,
+									   std::vector<Directory*>& relocated ) {
+	relocateFixed(
+		[&]( const Directory* directory ) {
+			return directory->FixedPath.compare( 0, oldPath.size(), oldPath ) == 0
+					   ? newPath + directory->FixedPath.substr( oldPath.size() )
+					   : directory->FixedPath;
+		},
+		relocated );
+}
+
+void FileWatcherHaiku::findFixedPaths( const std::string& name,
+									   std::vector<Directory*>& relocated ) {
+	relocateFixed(
+		[&]( const Directory* directory ) {
+			if ( !directory->Monitored ||
+				 FileInfo( directory->FixedPath ).identity() == directory->Node )
+				return directory->FixedPath;
+			// Renamed in place: spelled as it was, though it may be reached through a link.
+			const std::string& path = directory->FixedPath;
+			const std::string renamed( path.substr( 0, path.rfind( '/', path.size() - 2 ) + 1 ) +
+									   name + "/" );
+			if ( FileInfo( renamed ).identity() == directory->Node )
+				return renamed;
+			const std::string current( currentPath( directory->Node ) );
+			return current.empty() ? path : current;
+		},
+		relocated );
+}
+
+void FileWatcherHaiku::relocateFixed( const std::function<std::string( const Directory* )>& locate,
+									  std::vector<Directory*>& relocated ) {
 	for ( const auto& entry : mRegistrations ) {
 		Registration* registration = entry.second.get();
 		auto relocate = [&]( Directory* directory ) {
-			if ( NULL == directory->Parent &&
-				 directory->FixedPath.compare( 0, oldPath.size(), oldPath ) == 0 )
-				directory->FixedPath.replace( 0, oldPath.size(), newPath );
+			if ( NULL != directory->Parent )
+				return;
+			const std::string path( locate( directory ) );
+			if ( path == directory->FixedPath )
+				return;
+			directory->FixedPath = path;
+			relocated.push_back( directory );
+			mPathsChanged = !mPolled.empty();
 		};
 		if ( registration->HasLinks ) {
 			for ( Directory* directory : registration->All )
