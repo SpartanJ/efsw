@@ -183,7 +183,8 @@ UTEST( MoveFolderCrossDir, FolderBetweenTwoWatchedDirs ) {
 }
 
 #if EFSW_PLATFORM == EFSW_PLATFORM_INOTIFY || EFSW_PLATFORM == EFSW_PLATFORM_FSEVENTS || \
-	EFSW_PLATFORM == EFSW_PLATFORM_KQUEUE || EFSW_PLATFORM == EFSW_PLATFORM_WIN32
+	EFSW_PLATFORM == EFSW_PLATFORM_KQUEUE || EFSW_PLATFORM == EFSW_PLATFORM_WIN32 || \
+	EFSW_PLATFORM == EFSW_PLATFORM_HAIKU
 // With ReportCrossDirectoryMoves enabled, a rename across subdirectories of a single recursive
 // watch should produce exactly one Moved event (no Delete, no Add).
 UTEST( CrossDirMove, ReportsMovedEventWithOptionRecursive ) {

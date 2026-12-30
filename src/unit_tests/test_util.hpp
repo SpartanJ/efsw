@@ -108,7 +108,16 @@ inline std::string getTemporaryDirectory() {
 #else
 	const auto processId = getpid();
 #endif
-	return std::filesystem::temp_directory_path().string() + "/efsw_test_" +
+	std::filesystem::path base( std::filesystem::temp_directory_path() );
+#if !defined( _WIN32 ) && !defined( __APPLE__ )
+	// Tests compare absolute old paths with resolved ones, and backends report the path given.
+	// Haiku's /tmp is a link. macOS' is too, but FSEvents resolves it: tested as it comes.
+	std::error_code ec;
+	const std::filesystem::path resolved( std::filesystem::canonical( base, ec ) );
+	if ( !ec )
+		base = resolved;
+#endif
+	return base.string() + "/efsw_test_" +
 		   std::to_string( processId ) + "_" +
 		   std::to_string( std::hash<std::thread::id>{}( std::this_thread::get_id() ) );
 }
@@ -232,7 +241,8 @@ extern bool useGeneric;
 inline bool nativeCrossDirectoryMoves() {
 #if EFSW_PLATFORM == EFSW_PLATFORM_FSEVENTS
 	return !useGeneric && efsw::FileWatcherFSEvents::isGranular();
-#elif EFSW_PLATFORM == EFSW_PLATFORM_INOTIFY || EFSW_PLATFORM == EFSW_PLATFORM_WIN32
+#elif EFSW_PLATFORM == EFSW_PLATFORM_INOTIFY || EFSW_PLATFORM == EFSW_PLATFORM_WIN32 || \
+	EFSW_PLATFORM == EFSW_PLATFORM_HAIKU
 	return !useGeneric;
 #else
 	return false;

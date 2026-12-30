@@ -61,6 +61,10 @@ function conf_links()
 	if os.istarget("macosx") then
 		links { "CoreFoundation.framework", "CoreServices.framework" }
 	end
+
+	if os.istarget("haiku") then
+		links { "be" }
+	end
 end
 
 function conf_excludes()

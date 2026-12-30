@@ -7,6 +7,11 @@ if (NOT CMAKE_CXX_STANDARD)
 	set(CMAKE_CXX_STANDARD 11)
 endif()
 
+# Haiku links executables as shared objects: -fPIE is not enough for them.
+if(${CMAKE_SYSTEM_NAME} MATCHES "Haiku")
+	add_compile_options(-fPIC)
+endif()
+
 set(ESFW_MAIN_PROJECT OFF)
 
 if((CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR) AND(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME))
@@ -117,6 +122,10 @@ elseif(${CMAKE_SYSTEM_NAME} MATCHES "FreeBSD")
 		src/efsw/FileWatcherKqueue.cpp
 		src/efsw/WatcherKqueue.cpp
 	)
+elseif(${CMAKE_SYSTEM_NAME} MATCHES "Haiku")
+	list(APPEND EFSW_CPP_SOURCE
+		src/efsw/FileWatcherHaiku.cpp
+	)
 endif()
 
 if (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" OR
@@ -134,7 +143,12 @@ if(APPLE)
 	if(BUILD_STATIC_LIBS)
 		target_link_libraries(efsw-static PRIVATE ${MAC_LIBS})
 	endif()
-elseif(NOT(${CMAKE_SYSTEM_NAME} MATCHES "Haiku") AND NOT WIN32)
+elseif(${CMAKE_SYSTEM_NAME} MATCHES "Haiku")
+	target_link_libraries(efsw PRIVATE be)
+	if(BUILD_STATIC_LIBS)
+		target_link_libraries(efsw-static PRIVATE be)
+	endif()
+elseif(NOT WIN32)
 	target_link_libraries(efsw PRIVATE Threads::Threads)
 endif()
 
