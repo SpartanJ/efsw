@@ -108,7 +108,7 @@ These five layouts cover the cases the fuzzer was used for. Each runs 25 rounds 
 | Busiest | `--generic --optall --maxops 12` | Cross-watch moves between all registrations, many per pass |
 | Generic | `--generic` | A registration without the option among ones with it |
 | Nested generic | `--generic --nested` | Nested registrations on the polling backend |
-| Native | none | The platform's backend: inotify, FSEvents or kqueue |
+| Native | none | The platform's backend: inotify, FSEvents, kqueue or Haiku's node monitor |
 | Nested native | `--nested` | Nested registrations on the platform's backend |
 | Outer | `--outer`, with or without `--generic` | Registrations nested in a recursive one, each keeping its own view |
 
@@ -201,6 +201,8 @@ mind when reading results:
 - The generic backend passes the three generic layouts (busiest 1 to 400, generic and nested
   generic 1 to 200) on Linux, FreeBSD, macOS and Windows. The native backends:
   - **inotify** passes the native layouts on Linux.
+  - **Haiku** passes the native layouts, 1 to 100 and 201 to 240. In a virtual machine, more
+    than about 4 seeds at once are slower, not faster.
   - **FSEvents** doesn't pass: it may report more actions than occurred, as the main README
     says, such as an `Add` for a file that was only written, or a `Delete` for a file created
     and removed between two events. The replay reports those as errors.

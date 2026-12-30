@@ -26,7 +26,8 @@ static bool followsLinks() {
 #ifndef EFSW_PLATFORM
 #error "followsLinks() needs efsw/base.hpp for EFSW_PLATFORM"
 #endif
-#if EFSW_PLATFORM == EFSW_PLATFORM_INOTIFY || EFSW_PLATFORM == EFSW_PLATFORM_KQUEUE
+#if EFSW_PLATFORM == EFSW_PLATFORM_INOTIFY || EFSW_PLATFORM == EFSW_PLATFORM_KQUEUE || \
+	EFSW_PLATFORM == EFSW_PLATFORM_HAIKU
 	return true;
 #elif EFSW_PLATFORM == EFSW_PLATFORM_WIN32
 	return false;

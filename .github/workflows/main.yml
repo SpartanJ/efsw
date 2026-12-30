@@ -173,7 +173,7 @@ jobs:
             gmake -C make/bsd/ -j$(nproc) -e config=release_x86_64
             ./bin/efsw-unit_tests-release
   Haiku:
-    name: Haiku (Generic Watcher)
+    name: Haiku (Node Monitor)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
@@ -194,6 +194,9 @@ jobs:
           prepare: |
             pkgman install -y git gcc premake5
           run: |
+            set -e
             git config --global --add safe.directory "$GITHUB_WORKSPACE"
             premake5 --verbose gmake
-            make -C make/haiku/ -j$(nproc) -e config=release_arm64
+            make -C make/haiku/ -j$(nproc) -e config=release_x86_64
+            ./bin/efsw-unit_tests-release
+            ./bin/efsw-unit_tests-release --generic

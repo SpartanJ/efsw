@@ -475,10 +475,11 @@ int main( int argc, char** argv ) {
 	fileWatcher.watch();
 	// Whether the backend polls: the generic one, or kqueue, which scans every --ms too. The
 	// native backend, as efsw's base.hpp selects it: inotify on Linux, Windows' own, FSEvents on
-	// macOS unless built with EFSW_FSEVENTS_NOT_SUPPORTED, kqueue on the BSDs and that macOS,
-	// and the generic one everywhere else. It sets the waits, not the random draws, which a
-	// seed reproduces.
-#if defined( _WIN32 ) || ( defined( __linux__ ) && !defined( EFSW_KQUEUE ) ) || \
+	// macOS unless built with EFSW_FSEVENTS_NOT_SUPPORTED, the node monitor on Haiku, kqueue on
+	// the BSDs and that macOS, and the generic one everywhere else. It sets the waits, not the
+	// random draws, which a seed reproduces.
+#if defined( _WIN32 ) || defined( __HAIKU__ ) || \
+	( defined( __linux__ ) && !defined( EFSW_KQUEUE ) ) || \
 	( defined( __APPLE__ ) && !defined( EFSW_FSEVENTS_NOT_SUPPORTED ) )
 	const bool polling = generic;
 #else
