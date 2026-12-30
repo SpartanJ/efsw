@@ -22,6 +22,11 @@ class WatcherInotify : public Watcher {
 	WatchID InotifyID;
 
 	FileInfo DirInfo;
+
+	/// Of a root: which directory it is, to find its path again when it is moved, and the path it
+	/// was added with.
+	FileIdentity Identity;
+	std::string AddedDirectory;
 	bool syntheticEvents{ false };
 	bool reportCrossDirectoryMoves{ false };
 	/// Set when the logical watch is unregistered. Its deletion is deferred until the current

@@ -147,6 +147,10 @@ Community has been kind and contributed the recipes for different popular packag
   for example when a directory holding a registration is moved into a recursively watched tree:
   efsw then shares the native watch, delivers its events to every registration covering the
   directory, and removing one of them keeps the others working.
+* A watched directory that is renamed is still watched, and reported at its new path. When it is
+  moved to another directory that efsw does not watch, inotify does not tell where: the watch ends,
+  and `handleMissedFileActions()` is called. Neither is noticed when only a directory above it is
+  renamed or moved.
 
 ### Windows
 

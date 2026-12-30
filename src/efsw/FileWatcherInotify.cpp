@@ -135,7 +135,7 @@ WatchID FileWatcherInotify::addWatch( const std::string& directory, FileWatchLis
 
 	int wd = inotify_add_watch( mFD, dir.c_str(),
 								IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_MOVED_FROM |
-									IN_DELETE | IN_MODIFY );
+									IN_DELETE | IN_MODIFY | IN_MOVE_SELF );
 
 	if ( wd < 0 ) {
 		if ( errno == ENOENT ) {
@@ -200,6 +200,8 @@ WatchID FileWatcherInotify::addWatch( const std::string& directory, FileWatchLis
 	}
 
 	if ( NULL == pWatch->Parent ) {
+		pWatch->Identity = fi.identity();
+		pWatch->AddedDirectory = dir;
 		Lock l( mRealWatchesLock );
 		mRealWatches[pWatch->ID] = pWatch;
 	}
@@ -444,6 +446,9 @@ void FileWatcherInotify::removeWatch( const std::string& directory ) {
 				watch = real.second;
 				break;
 			}
+			// One that was moved is also known by the path it was added with.
+			if ( real.second->AddedDirectory == dir )
+				watch = real.second;
 		}
 	}
 	if ( NULL == watch ) {
@@ -522,6 +527,72 @@ void FileWatcherInotify::renameWatchedDirectoriesLocked( const std::string& oldP
 		WatcherInotify* parent = findWatchLocked( parentPath, moved->ID );
 		if ( parent && parent != moved->Parent )
 			setParentLocked( moved, parent );
+	}
+}
+
+std::string FileWatcherInotify::findMovedRoot( const WatcherInotify* root ) {
+	auto isRoot = [root]( const std::string& path ) {
+		return FileInfo( path, true ).identity() == root->Identity;
+	};
+	if ( !mLastArrival.empty() && isRoot( mLastArrival ) )
+		return mLastArrival;
+	std::string parent( root->Directory );
+	FileSystem::dirRemoveSlashAtEnd( parent );
+	parent = FileSystem::pathRemoveFileName( parent );
+	FileSystem::dirAddSlashAtEnd( parent );
+	for ( const FileInfo& entry : FileSystem::filesInfoFromPath( parent ) )
+		// The same directory may be found through a symbolic link.
+		if ( entry.identity() == root->Identity && isRoot( entry.Filepath ) )
+			return entry.Filepath;
+	return "";
+}
+
+void FileWatcherInotify::rootMoved( WatcherInotify* root ) {
+	Lock initLock( mInitLock );
+	// Moved with a watched directory that told its new path, or moved back.
+	if ( root->Removed || FileInfo( root->Directory ).identity() == root->Identity )
+		return;
+
+	const std::string oldPath( root->Directory );
+	std::string newPath( findMovedRoot( root ) );
+	if ( !newPath.empty() ) {
+		FileSystem::dirAddSlashAtEnd( newPath );
+		{
+			Lock lock( mWatchesLock );
+			renameWatchedDirectoriesLocked( oldPath, newPath );
+		}
+		coverRelocated();
+		return;
+	}
+
+	std::vector<WatcherInotify*> ended;
+	{
+		Lock lock( mWatchesLock );
+		{
+			Lock l( mRealWatchesLock );
+			for ( const auto& real : mRealWatches )
+				// Something else may have its old path already, and be watched there.
+				if ( -1 != String::strStartsWith( oldPath, real.second->Directory ) &&
+					 FileInfo( real.second->Directory ).identity() != real.second->Identity )
+					ended.push_back( real.second );
+		}
+	}
+	// The inner ones first, so that none is in the way when a listener watches a path again.
+	std::stable_sort( ended.begin(), ended.end(),
+					  []( const WatcherInotify* left, const WatcherInotify* right ) {
+						  return left->Directory.size() > right->Directory.size();
+					  } );
+	// They are deleted after the batch.
+	for ( WatcherInotify* watch : ended ) {
+		// Not if the listener of another one removed it, and maybe deleted its listener.
+		if ( watch->Removed )
+			continue;
+		{
+			Lock lock( mWatchesLock );
+			removeWatchLocked( watch );
+		}
+		if ( watch->Listener )
+			watch->Listener->handleMissedFileActions( watch->ID, watch->Directory );
 	}
 }
 
@@ -689,6 +760,17 @@ void FileWatcherInotify::run() {
 							}
 						}
 					}
+
+					if ( event.mask & IN_MOVE_SELF ) {
+						for ( WatcherInotify* owner : owners )
+							if ( NULL == owner->Parent )
+								rootMoved( owner );
+						continue;
+					}
+
+					if ( ( event.mask & IN_MOVED_TO ) && ( event.mask & IN_ISDIR ) &&
+						 !owners.empty() )
+						mLastArrival = owners[0]->Directory + event.filename;
 
 					if ( event.mask & IN_MOVED_FROM ) {
 						destinationOwners.clear();

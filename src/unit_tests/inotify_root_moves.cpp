@@ -1,0 +1,250 @@
+#include "test_util.hpp"
+#include "utest.h"
+
+#include <efsw/base.hpp>
+#include <efsw/efsw.hpp>
+
+#if EFSW_PLATFORM == EFSW_PLATFORM_INOTIFY
+
+#include <atomic>
+#include <filesystem>
+#include <set>
+
+// The root of a registration is renamed or moved, and nothing watches the directory that holds it.
+// inotify keeps watching it, but does not tell its new path.
+
+using namespace efsw_test;
+
+namespace {
+
+struct RootListener : public TestListener {
+	efsw::FileWatcher* Watcher{ NULL };
+	/// Removed from the callback.
+	efsw::WatchID Remove{ 0 };
+	/// Watched again from the callback, once a registration ended.
+	std::string Again;
+	std::atomic<int> Missed{ 0 };
+	std::set<std::string> AddedPaths;
+	std::atomic<long> Added{ 0 };
+
+	void handleMissedFileActions( efsw::WatchID, const std::string& directory ) override {
+		if ( Remove > 0 )
+			Watcher->removeWatch( Remove );
+		if ( !Again.empty() && directory == Again + "/" )
+			Added = Watcher->addWatch( Again, this, true );
+		std::lock_guard<std::mutex> lock( mtx );
+		++Missed;
+		cv.notify_one();
+	}
+
+	bool waitForMissed( int count ) {
+		std::unique_lock<std::mutex> lock( mtx );
+		return cv.wait_for( lock, std::chrono::seconds( 3 ), [&] { return Missed == count; } );
+	}
+
+	void handleFileAction( efsw::WatchID id, const std::string& directory,
+						   const std::string& filename, efsw::Action action,
+						   const std::string& oldFilename ) override {
+		if ( action == efsw::Actions::Add ) {
+			std::lock_guard<std::mutex> lock( mtx );
+			AddedPaths.insert( directory + filename );
+		}
+		TestListener::handleFileAction( id, directory, filename, action, oldFilename );
+	}
+
+	bool reported( const std::string& path ) {
+		std::lock_guard<std::mutex> lock( mtx );
+		return AddedPaths.count( path ) != 0;
+	}
+
+	/// Creates a file, and waits for its Add at that same path.
+	bool reports( const std::string& directory, const std::string& name ) {
+		return createFile( directory + "/" + name, "x" ) &&
+			   waitForActions( efsw::Actions::Add, name, 3000 ) &&
+			   reported( directory + "/" + name );
+	}
+};
+
+/// base/root/sub, base/other and base/unwatched.
+struct Tree {
+	std::string Base{ getTemporaryDirectory() + "_root_moves" };
+	std::string Root{ Base + "/root" };
+	bool Created{ true };
+
+	Tree() {
+		removeDirectory( Base );
+		for ( const char* directory : { "", "/root", "/root/sub", "/other", "/unwatched" } )
+			Created = createDirectory( Base + directory ) && Created;
+	}
+
+	~Tree() { removeDirectory( Base ); }
+};
+
+} // namespace
+
+UTEST( InotifyRootMoves, RenamedRootIsReportedAtItsNewPath ) {
+	if ( useGeneric )
+		return;
+	Tree tree;
+	ASSERT_TRUE( tree.Created );
+	const std::string renamed( tree.Base + "/renamed" );
+	RootListener listener;
+	efsw::FileWatcher watcher;
+	const efsw::WatchID id = watcher.addWatch( tree.Root, &listener, true );
+	ASSERT_GT( id, 0 );
+	watcher.watch();
+	ASSERT_TRUE( renameFile( tree.Root, renamed ) );
+	// Links to it are not its path, wherever they are listed.
+	for ( const char* link : { "/a", "/link", "/renamed_link", "/z" } )
+		std::filesystem::create_directory_symlink( renamed, tree.Base + link );
+	EXPECT_TRUE( listener.reports( renamed, "file" ) );
+	EXPECT_TRUE( listener.reports( renamed + "/sub", "below" ) );
+	// A new directory is watched too.
+	EXPECT_TRUE( createDirectory( renamed + "/new" ) );
+	EXPECT_TRUE( listener.waitForActions( efsw::Actions::Add, "new" ) );
+	EXPECT_TRUE( listener.reports( renamed + "/new", "inside" ) );
+	EXPECT_EQ( 0, listener.Missed.load() );
+
+	// Another directory with its old path can be watched.
+	ASSERT_TRUE( createDirectory( tree.Root ) );
+	const efsw::WatchID second = watcher.addWatch( tree.Root, &listener, true );
+	EXPECT_GT( second, 0 );
+	EXPECT_TRUE( listener.reports( tree.Root, "other" ) );
+	// That path is the second one's first, and then the one that the first was added with.
+	watcher.removeWatch( tree.Root );
+	ASSERT_EQ( 1u, watcher.directories().size() );
+	EXPECT_TRUE( watcher.directories()[0] == renamed + "/" );
+	watcher.removeWatch( tree.Root );
+	EXPECT_EQ( 0u, watcher.directories().size() );
+}
+
+// A directory created just before the rename is looked for when it has moved with the root.
+UTEST( InotifyRootMoves, DirectoryCreatedBeforeTheRenameIsWatched ) {
+	if ( useGeneric )
+		return;
+	Tree tree;
+	ASSERT_TRUE( tree.Created );
+	const std::string renamed( tree.Base + "/renamed" );
+	RootListener listener;
+	efsw::FileWatcher watcher;
+	ASSERT_GT( watcher.addWatch( tree.Root, &listener, true ), 0 );
+	// Queued before the events are read.
+	ASSERT_TRUE( createDirectory( tree.Root + "/new" ) );
+	ASSERT_TRUE( renameFile( tree.Root, renamed + "_first" ) );
+	ASSERT_TRUE( renameFile( renamed + "_first", renamed ) );
+	watcher.watch();
+	EXPECT_TRUE( listener.reports( renamed, "file" ) );
+	EXPECT_TRUE( listener.reports( renamed + "/new", "inside" ) );
+}
+
+// Where it went cannot be told: the registration ends, and the listener is told.
+UTEST( InotifyRootMoves, RootMovedElsewhereEndsItsRegistration ) {
+	if ( useGeneric )
+		return;
+	Tree tree;
+	ASSERT_TRUE( tree.Created );
+	RootListener listener;
+	efsw::FileWatcher watcher;
+	const efsw::WatchID id = watcher.addWatch( tree.Root, &listener, true );
+	ASSERT_GT( id, 0 );
+	watcher.watch();
+	ASSERT_TRUE( renameFile( tree.Root, tree.Base + "/unwatched/root" ) );
+	EXPECT_TRUE( listener.waitForMissed( 1 ) );
+	EXPECT_EQ( 0u, watcher.directories().size() );
+	watcher.removeWatch( id );
+
+	EXPECT_TRUE( createFile( tree.Base + "/unwatched/root/file", "x" ) );
+	EXPECT_TRUE( createFile( tree.Base + "/unwatched/root/sub/file", "x" ) );
+	ASSERT_TRUE( createDirectory( tree.Root ) );
+	ASSERT_GT( watcher.addWatch( tree.Root, &listener, true ), 0 );
+	EXPECT_TRUE( listener.reports( tree.Root, "again" ) );
+	EXPECT_EQ( -1, listener.indexOf( efsw::Actions::Add, "file" ) );
+	EXPECT_EQ( 1, listener.Missed.load() );
+}
+
+// The listener can watch the path again from the callback, when something else has taken it.
+UTEST( InotifyRootMoves, ReplacedRootIsWatchedAgainFromTheCallback ) {
+	if ( useGeneric )
+		return;
+	Tree tree;
+	ASSERT_TRUE( tree.Created );
+	RootListener listener;
+	efsw::FileWatcher watcher;
+	listener.Watcher = &watcher;
+	listener.Again = tree.Root;
+	ASSERT_GT( watcher.addWatch( tree.Root, &listener, true ), 0 );
+	ASSERT_TRUE( renameFile( tree.Root, tree.Base + "/unwatched/root" ) );
+	ASSERT_TRUE( renameFile( tree.Base + "/other", tree.Root ) );
+	watcher.watch();
+	EXPECT_TRUE( listener.waitForMissed( 1 ) );
+	EXPECT_LT( 0, listener.Added.load() );
+	EXPECT_TRUE( listener.reports( tree.Root, "file" ) );
+}
+
+// Two registrations end, and the listener of the first one told removes the other.
+UTEST( InotifyRootMoves, RegistrationRemovedFromTheCallbackIsNotTold ) {
+	if ( useGeneric )
+		return;
+	Tree tree;
+	ASSERT_TRUE( tree.Created );
+	RootListener outer, inner, other;
+	efsw::FileWatcher watcher;
+	const efsw::WatchID outerId = watcher.addWatch( tree.Root, &outer, false );
+	ASSERT_GT( outerId, 0 );
+	inner.Watcher = &watcher;
+	inner.Remove = outerId;
+	ASSERT_GT( watcher.addWatch( tree.Root + "/sub", &inner, true ), 0 );
+	watcher.watch();
+	ASSERT_TRUE( renameFile( tree.Root, tree.Base + "/unwatched/root" ) );
+	EXPECT_TRUE( inner.waitForMissed( 1 ) );
+	ASSERT_GT( watcher.addWatch( tree.Base + "/other", &other, true ), 0 );
+	EXPECT_TRUE( other.reports( tree.Base + "/other", "later" ) );
+	EXPECT_EQ( 0, outer.Missed.load() );
+	EXPECT_EQ( 1u, watcher.directories().size() );
+}
+
+// Another registration sees it arrive.
+UTEST( InotifyRootMoves, RootMovedIntoAnotherRegistrationIsReportedAtItsNewPath ) {
+	if ( useGeneric )
+		return;
+	for ( bool recursive : { false, true } ) {
+		Tree tree;
+		ASSERT_TRUE( tree.Created );
+		RootListener root, other;
+		efsw::FileWatcher watcher;
+		ASSERT_GT( watcher.addWatch( tree.Root, &root, true ), 0 );
+		ASSERT_GT( watcher.addWatch( tree.Base + "/other", &other, recursive ), 0 );
+		watcher.watch();
+		ASSERT_TRUE( renameFile( tree.Root, tree.Base + "/other/moved" ) );
+		EXPECT_TRUE( other.waitForActions( efsw::Actions::Add, "moved" ) );
+		EXPECT_TRUE( root.reports( tree.Base + "/other/moved", "file" ) );
+		EXPECT_TRUE( root.reports( tree.Base + "/other/moved/sub", "below" ) );
+		if ( recursive ) {
+			EXPECT_TRUE( other.waitForActions( efsw::Actions::Add, "below" ) );
+			EXPECT_TRUE( other.reported( tree.Base + "/other/moved/sub/below" ) );
+		}
+		EXPECT_EQ( 0, root.Missed.load() );
+	}
+}
+
+// A registration inside the root moves with it, and is not told by its own watch.
+UTEST( InotifyRootMoves, RegistrationInsideTheRootMovesWithIt ) {
+	if ( useGeneric )
+		return;
+	Tree tree;
+	ASSERT_TRUE( tree.Created );
+	RootListener outer, inner;
+	efsw::FileWatcher watcher;
+	ASSERT_GT( watcher.addWatch( tree.Root, &outer, false ), 0 );
+	ASSERT_GT( watcher.addWatch( tree.Root + "/sub", &inner, true ), 0 );
+	watcher.watch();
+	ASSERT_TRUE( renameFile( tree.Root, tree.Base + "/renamed" ) );
+	EXPECT_TRUE( outer.reports( tree.Base + "/renamed", "file" ) );
+	EXPECT_TRUE( inner.reports( tree.Base + "/renamed/sub", "below" ) );
+	ASSERT_TRUE( renameFile( tree.Base + "/renamed", tree.Base + "/unwatched/root" ) );
+	EXPECT_TRUE( outer.waitForMissed( 1 ) );
+	EXPECT_TRUE( inner.waitForMissed( 1 ) );
+	EXPECT_EQ( 0u, watcher.directories().size() );
+}
+
+#endif
