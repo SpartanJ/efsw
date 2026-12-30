@@ -84,10 +84,11 @@ bool pollsSnapshots() {
 #endif
 }
 
-// inotify and Windows report every create and delete. FSEvents can merge a create and a
+// inotify, Windows and Haiku report every create and delete. FSEvents can merge a create and a
 // delete of one path into a single record, reported as Delete only.
 bool reportsEveryCreate() {
-#if EFSW_PLATFORM == EFSW_PLATFORM_INOTIFY || EFSW_PLATFORM == EFSW_PLATFORM_WIN32
+#if EFSW_PLATFORM == EFSW_PLATFORM_INOTIFY || EFSW_PLATFORM == EFSW_PLATFORM_WIN32 || \
+	EFSW_PLATFORM == EFSW_PLATFORM_HAIKU
 	return !useGeneric;
 #else
 	return false;
@@ -1058,10 +1059,10 @@ struct NestedRegistrationMove {
 	}
 };
 
-// inotify watches the directory itself, so a registration keeps working after its directory
-// is moved. The other backends watch paths, and lose a registration whose path moved away.
+// inotify and Haiku watch the directory itself, so a registration keeps working after its
+// directory is moved. The other backends watch paths, and lose a registration whose path moved away.
 bool followsMovedRegistrations() {
-#if EFSW_PLATFORM == EFSW_PLATFORM_INOTIFY
+#if EFSW_PLATFORM == EFSW_PLATFORM_INOTIFY || EFSW_PLATFORM == EFSW_PLATFORM_HAIKU
 	return !useGeneric;
 #else
 	return false;

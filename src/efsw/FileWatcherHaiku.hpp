@@ -5,11 +5,27 @@
 
 #if EFSW_PLATFORM == EFSW_PLATFORM_HAIKU
 
+#include <efsw/FileInfo.hpp>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
 namespace efsw {
 
 /// Implementation for Haiku based on its node monitor.
-/// Not functional yet: it never initializes, so that FileWatcher falls back to the generic
-/// watcher.
+///
+/// Every covered directory has a node monitor, and every volume holding one a monitor of the stat
+/// changes of its files. A looper only queues their messages; the event thread replays them, in
+/// order, over a tree of the covered directories of each registration.
+///
+/// The messages identify directories and files by node, and a move is a single message. So
+/// directories are listed by node too, and it does not matter whether they were moved meanwhile.
+/// A listing may still be ahead of the queued messages: these are applied anyway, and lead to
+/// the same tree in the end.
 /// @class FileWatcherHaiku
 class FileWatcherHaiku : public FileWatcherImpl {
   public:
@@ -31,7 +47,7 @@ class FileWatcherHaiku : public FileWatcherImpl {
 	/// Updates the watcher. Must be called often.
 	void watch() override;
 
-	/// Handles the action
+	/// Unused: the event thread handles the messages.
 	void handleAction( Watcher* watch, const std::string& filename, unsigned long action,
 					   const std::string& oldFilename = "" ) override;
 
@@ -39,7 +55,162 @@ class FileWatcherHaiku : public FileWatcherImpl {
 	std::vector<std::string> directories() override;
 
   protected:
+	struct IdentityHash {
+		size_t operator()( const FileIdentity& id ) const {
+			return std::hash<Uint64>()( id.second * 31 + id.first );
+		}
+	};
+
+	struct Registration;
+	struct Directory;
+
+	struct Entry {
+		FileIdentity Node;
+		bool IsDirectory;
+		/// The covered directory it is, or that it links to.
+		Directory* Covered;
+	};
+
+	/// A directory covered for a registration, which has one per node at most.
+	struct Directory {
+		Registration* Owner;
+		FileIdentity Node;
+		/// NULL for the root of the registration and for the targets of followed links outside
+		/// of it, whose path is FixedPath.
+		Directory* Parent;
+		std::string Name;
+		std::string FixedPath;
+		std::unordered_map<std::string, Entry> Entries;
+		/// Whether its node is monitored: not anymore once the directory is deleted.
+		bool Monitored;
+
+		/// @return Its path, with a final separator.
+		std::string path() const;
+	};
+
+	struct Registration {
+		WatchID ID;
+		FileWatchListener* Listener;
+		bool Recursive;
+		bool CrossDirectoryMoves;
+		bool Removed;
+		/// It follows, or followed, a link: a directory may be reached through several.
+		bool HasLinks;
+		/// The mark queued before its first monitor: older messages are not for it.
+		unsigned int Since;
+		Directory* Root;
+		std::unordered_map<FileIdentity, Directory*, IdentityHash> ByNode;
+		std::unordered_set<Directory*> All;
+	};
+
+	typedef std::shared_ptr<Registration> RegistrationPtr;
+
+	/// A callback to be made once the trees reflect the message.
+	struct Notification {
+		RegistrationPtr Target;
+		std::string Directory;
+		std::string Filename;
+		Action What;
+		std::string OldFilename;
+	};
+
+	/// The looper, its handlers, and the queue they fill. Hides Haiku's headers.
+	struct Monitor;
+	struct Message;
+
+	std::unique_ptr<Monitor> mMonitor;
+	std::unique_ptr<Thread> mThread;
+	/// Protects everything below but mRootPaths. Held around the callbacks, so that no listener
+	/// is in use once removeWatch() returns.
+	Mutex mInitLock;
+	std::map<WatchID, RegistrationPtr> mRegistrations;
+	std::unordered_map<FileIdentity, std::vector<Directory*>, IdentityHash> mByNode;
+	/// The directory entries of each file.
+	typedef std::pair<Directory*, std::string> FileEntry;
+	std::unordered_map<FileIdentity, std::vector<FileEntry>, IdentityHash> mFiles;
+	/// Monitored directories of each volume.
+	std::map<Uint64, size_t> mVolumes;
+	WatchID mLastWatchID;
+	unsigned int mLastMark;
+	unsigned int mCurrentMark;
+	/// Registrations with directories left without monitor since the last callback.
+	std::vector<RegistrationPtr> mMissed;
+	/// So that directories() does not wait for a callback.
+	Mutex mRootPathsLock;
+	std::map<WatchID, std::string> mRootPaths;
+
 	bool pathInWatches( const std::string& path ) override;
+
+	Errors::Error getWatchConflict( const std::string& directory, bool recursive ) const;
+
+	void run();
+
+	void process( const Message& message );
+
+	void notify( const std::vector<Notification>& notifications );
+
+	void created( const Message& message, std::vector<Notification>& notifications );
+
+	void removed( const Message& message, std::vector<Notification>& notifications );
+
+	void moved( const Message& message, std::vector<Notification>& notifications );
+
+	void changed( const Message& message, std::vector<Notification>& notifications );
+
+	/// The covered directories with that node whose registration wants the current message.
+	std::vector<Directory*> covering( const FileIdentity& node ) const;
+
+	RegistrationPtr pointerTo( const Registration* registration ) const;
+
+	/// Covers a directory, and what is below it in a recursive registration.
+	/// @return NULL if it could not be monitored.
+	Directory* cover( Registration* registration, const FileIdentity& node, Directory* parent,
+					  const std::string& name, const std::string& fixedPath );
+
+	/// Reads the entries of a directory just covered. Subdirectories to list too are appended.
+	void list( Directory* directory, std::vector<Directory*>& pending );
+
+	/// Sets an entry, replacing the one it has with that name, and covers it if it has to be.
+	/// @param pending Where to append the directory covered, to be listed; NULL to list it now.
+	void setEntry( Directory* directory, const std::string& name, const FileIdentity& node,
+				   bool isDirectory, bool isLink, std::vector<Directory*>* pending );
+
+	/// Covers the target of a link, if it is to be followed.
+	void follow( Directory* directory, const std::string& name, Entry& entry,
+				 std::vector<Directory*>* pending );
+
+	/// Monitors a directory, without listing it.
+	Directory* monitor( Registration* registration, const FileIdentity& node, Directory* parent,
+						const std::string& name, const std::string& fixedPath );
+
+	/// Lists a directory just monitored, and all below it.
+	void listTree( Directory* directory );
+
+	/// Places a covered directory as an entry of another, unless that would close a loop.
+	/// @return Whether it did.
+	bool attach( Directory* child, Directory* parent, const std::string& name );
+
+	/// Takes an entry out of a directory, without touching what it covers.
+	/// @return Whether it had that entry with that node.
+	bool takeEntry( Directory* directory, const std::string& name, const FileIdentity& node,
+					Entry& entry );
+
+	/// What an entry that is gone covered is not covered anymore, unless another link reaches it.
+	void release( Directory* directory, const Entry& entry );
+
+	/// Deletes the covered directories that the root of their registration does not reach.
+	void sweep( Registration* registration );
+
+	void destroy( Directory* directory );
+
+	void stopMonitoring( Directory* directory );
+
+	/// A directory moved: roots and link targets inside it have a new path.
+	void moveFixedPaths( const std::string& oldPath, const std::string& newPath );
+
+	void removeRegistration( const RegistrationPtr& registration );
+
+	void forgetFile( const FileIdentity& node, Directory* directory, const std::string& name );
 };
 
 } // namespace efsw

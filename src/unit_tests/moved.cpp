@@ -130,7 +130,8 @@ UTEST( Moved, MoveFileBetweenDirectories ) {
 }
 
 #if EFSW_PLATFORM == EFSW_PLATFORM_INOTIFY || EFSW_PLATFORM == EFSW_PLATFORM_FSEVENTS || \
-	EFSW_PLATFORM == EFSW_PLATFORM_KQUEUE || EFSW_PLATFORM == EFSW_PLATFORM_WIN32
+	EFSW_PLATFORM == EFSW_PLATFORM_KQUEUE || EFSW_PLATFORM == EFSW_PLATFORM_WIN32 || \
+	EFSW_PLATFORM == EFSW_PLATFORM_HAIKU
 UTEST( Moved, CrossDirectoryBetweenIndependentWatchesIsMoved ) {
 	std::string sourceDir = getTemporaryDirectory() + "_source";
 	std::string destinationDir = getTemporaryDirectory() + "_destination";

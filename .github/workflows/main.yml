@@ -173,7 +173,7 @@ jobs:
             gmake -C make/bsd/ -j$(nproc) -e config=release_x86_64
             ./bin/efsw-unit_tests-release
   Haiku:
-    name: Haiku (Generic Watcher)
+    name: Haiku (Node Monitor)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
