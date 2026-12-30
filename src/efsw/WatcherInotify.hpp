@@ -23,9 +23,10 @@ class WatcherInotify : public Watcher {
 
 	FileInfo DirInfo;
 
-	/// Of a root: which directory it is, to find its path again when it is moved, and the path it
-	/// was added with.
+	/// Of a root and of the target of a followed link: which directory it is, to find its path
+	/// again when it is moved.
 	FileIdentity Identity;
+	/// Of a root: the path it was added with.
 	std::string AddedDirectory;
 	bool syntheticEvents{ false };
 	bool reportCrossDirectoryMoves{ false };

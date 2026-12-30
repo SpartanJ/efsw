@@ -199,8 +199,10 @@ WatchID FileWatcherInotify::addWatch( const std::string& directory, FileWatchLis
 			mFollowedLinks[pWatch] = FileSystem::fileNameFromPath( directory );
 	}
 
-	if ( NULL == pWatch->Parent ) {
+	if ( NULL == parent || "" != link )
 		pWatch->Identity = fi.identity();
+
+	if ( NULL == pWatch->Parent ) {
 		pWatch->AddedDirectory = dir;
 		Lock l( mRealWatchesLock );
 		mRealWatches[pWatch->ID] = pWatch;
@@ -530,31 +532,33 @@ void FileWatcherInotify::renameWatchedDirectoriesLocked( const std::string& oldP
 	}
 }
 
-std::string FileWatcherInotify::findMovedRoot( const WatcherInotify* root ) {
-	auto isRoot = [root]( const std::string& path ) {
-		return FileInfo( path, true ).identity() == root->Identity;
+std::string FileWatcherInotify::findMoved( const WatcherInotify* watch ) {
+	auto isWatched = [watch]( const std::string& path ) {
+		return FileInfo( path, true ).identity() == watch->Identity;
 	};
-	if ( !mLastArrival.empty() && isRoot( mLastArrival ) )
+	if ( !mLastArrival.empty() && isWatched( mLastArrival ) )
 		return mLastArrival;
-	std::string parent( root->Directory );
+	std::string parent( watch->Directory );
 	FileSystem::dirRemoveSlashAtEnd( parent );
 	parent = FileSystem::pathRemoveFileName( parent );
 	FileSystem::dirAddSlashAtEnd( parent );
 	for ( const FileInfo& entry : FileSystem::filesInfoFromPath( parent ) )
 		// The same directory may be found through a symbolic link.
-		if ( entry.identity() == root->Identity && isRoot( entry.Filepath ) )
+		if ( entry.identity() == watch->Identity && isWatched( entry.Filepath ) )
 			return entry.Filepath;
 	return "";
 }
 
-void FileWatcherInotify::rootMoved( WatcherInotify* root ) {
+void FileWatcherInotify::unwatchedMove( WatcherInotify* moved ) {
 	Lock initLock( mInitLock );
+	if ( NULL != moved->Parent && !mFollowedLinks.count( moved ) )
+		return;
 	// Moved with a watched directory that told its new path, or moved back.
-	if ( root->Removed || FileInfo( root->Directory ).identity() == root->Identity )
+	if ( moved->Removed || FileInfo( moved->Directory ).identity() == moved->Identity )
 		return;
 
-	const std::string oldPath( root->Directory );
-	std::string newPath( findMovedRoot( root ) );
+	const std::string oldPath( moved->Directory );
+	std::string newPath( findMoved( moved ) );
 	if ( !newPath.empty() ) {
 		FileSystem::dirAddSlashAtEnd( newPath );
 		{
@@ -569,12 +573,18 @@ void FileWatcherInotify::rootMoved( WatcherInotify* root ) {
 	{
 		Lock lock( mWatchesLock );
 		{
+			// Something else may have its old path already, and be watched there.
+			auto isLost = [&oldPath]( const WatcherInotify* watch ) {
+				return -1 != String::strStartsWith( oldPath, watch->Directory ) &&
+					   FileInfo( watch->Directory ).identity() != watch->Identity;
+			};
 			Lock l( mRealWatchesLock );
 			for ( const auto& real : mRealWatches )
-				// Something else may have its old path already, and be watched there.
-				if ( -1 != String::strStartsWith( oldPath, real.second->Directory ) &&
-					 FileInfo( real.second->Directory ).identity() != real.second->Identity )
+				if ( isLost( real.second ) )
 					ended.push_back( real.second );
+			for ( const auto& link : mFollowedLinks )
+				if ( isLost( link.first ) )
+					ended.push_back( link.first );
 		}
 	}
 	// The inner ones first, so that none is in the way when a listener watches a path again.
@@ -587,10 +597,17 @@ void FileWatcherInotify::rootMoved( WatcherInotify* root ) {
 		// Not if the listener of another one removed it, and maybe deleted its listener.
 		if ( watch->Removed )
 			continue;
+		WatcherInotify* parent = watch->Parent;
+		std::string link;
 		{
 			Lock lock( mWatchesLock );
+			if ( NULL != parent )
+				link = parent->Directory + mFollowedLinks[watch];
 			removeWatchLocked( watch );
 		}
+		// The link may lead to another directory by now.
+		if ( NULL != parent )
+			checkForNewWatcher( parent, link );
 		if ( watch->Listener )
 			watch->Listener->handleMissedFileActions( watch->ID, watch->Directory );
 	}
@@ -763,8 +780,7 @@ void FileWatcherInotify::run() {
 
 					if ( event.mask & IN_MOVE_SELF ) {
 						for ( WatcherInotify* owner : owners )
-							if ( NULL == owner->Parent )
-								rootMoved( owner );
+							unwatchedMove( owner );
 						continue;
 					}
 

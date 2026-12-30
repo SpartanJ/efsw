@@ -247,4 +247,103 @@ UTEST( InotifyRootMoves, RegistrationInsideTheRootMovesWithIt ) {
 	EXPECT_EQ( 0u, watcher.directories().size() );
 }
 
+namespace {
+
+/// The tree, with a link in root to base/unwatched/target, which nothing else watches.
+struct LinkedTree : public Tree {
+	std::string Target{ Base + "/unwatched/target" };
+	std::string Elsewhere{ Base + "/elsewhere" };
+	RootListener Listener, Outer;
+	efsw::FileWatcher Watcher;
+	efsw::WatchID Id{ 0 };
+
+	LinkedTree() {
+		for ( const std::string& directory : { Target, Target + "/sub", Elsewhere } )
+			Created = createDirectory( directory ) && Created;
+		std::filesystem::create_directory_symlink( Target, Root + "/link" );
+		Watcher.followSymlinks( true );
+		Watcher.allowOutOfScopeLinks( true );
+		Id = Watcher.addWatch( Root, &Listener, true );
+	}
+
+	~LinkedTree() { Watcher.removeWatch( Id ); }
+};
+
+} // namespace
+
+// The target of a followed link is renamed.
+UTEST( InotifyRootMoves, RenamedLinkTargetIsReportedAtItsNewPath ) {
+	if ( useGeneric )
+		return;
+	LinkedTree tree;
+	ASSERT_TRUE( tree.Created );
+	ASSERT_GT( tree.Id, 0 );
+	tree.Watcher.watch();
+	const std::string renamed( tree.Base + "/unwatched/renamed" );
+	ASSERT_TRUE( renameFile( tree.Target, renamed ) );
+	EXPECT_TRUE( tree.Listener.reports( renamed, "file" ) );
+	EXPECT_TRUE( tree.Listener.reports( renamed + "/sub", "below" ) );
+	EXPECT_TRUE( createDirectory( renamed + "/new" ) );
+	EXPECT_TRUE( tree.Listener.waitForActions( efsw::Actions::Add, "new" ) );
+	EXPECT_TRUE( tree.Listener.reports( renamed + "/new", "inside" ) );
+	EXPECT_EQ( 0, tree.Listener.Missed.load() );
+	// It is still followed through the link: not once that is deleted.
+	EXPECT_TRUE( removeFile( tree.Root + "/link" ) );
+	EXPECT_TRUE( tree.Listener.waitForActions( efsw::Actions::Delete, "link" ) );
+	EXPECT_TRUE( createFile( renamed + "/late", "x" ) );
+	EXPECT_TRUE( waitForPending( tree.Listener, tree.Root ) );
+	EXPECT_EQ( -1, tree.Listener.indexOf( efsw::Actions::Add, "late" ) );
+}
+
+// Where it went cannot be told: it is not watched anymore, but the registration goes on.
+UTEST( InotifyRootMoves, LinkTargetMovedElsewhereIsNotWatchedAnymore ) {
+	if ( useGeneric )
+		return;
+	LinkedTree tree;
+	ASSERT_TRUE( tree.Created );
+	ASSERT_GT( tree.Id, 0 );
+	tree.Watcher.watch();
+	ASSERT_TRUE( renameFile( tree.Target, tree.Elsewhere + "/moved" ) );
+	EXPECT_TRUE( tree.Listener.waitForMissed( 1 ) );
+	EXPECT_TRUE( createFile( tree.Elsewhere + "/moved/late", "x" ) );
+	EXPECT_TRUE( createFile( tree.Elsewhere + "/moved/sub/late", "x" ) );
+	EXPECT_TRUE( tree.Listener.reports( tree.Root + "/sub", "file" ) );
+	EXPECT_EQ( -1, tree.Listener.indexOf( efsw::Actions::Add, "late" ) );
+	EXPECT_EQ( 1u, tree.Watcher.directories().size() );
+	EXPECT_EQ( 1, tree.Listener.Missed.load() );
+}
+
+// Another directory has its path by then: the link leads there.
+UTEST( InotifyRootMoves, ReplacedLinkTargetIsFollowed ) {
+	if ( useGeneric )
+		return;
+	LinkedTree tree;
+	ASSERT_TRUE( tree.Created );
+	ASSERT_GT( tree.Id, 0 );
+	ASSERT_TRUE( renameFile( tree.Target, tree.Elsewhere + "/moved" ) );
+	ASSERT_TRUE( renameFile( tree.Base + "/other", tree.Target ) );
+	tree.Watcher.watch();
+	EXPECT_TRUE( tree.Listener.waitForMissed( 1 ) );
+	EXPECT_TRUE( tree.Listener.reports( tree.Target, "file" ) );
+}
+
+// A root that moves elsewhere takes the link target of another registration with it.
+UTEST( InotifyRootMoves, LinkTargetInsideAMovedRootIsNotWatchedAnymore ) {
+	if ( useGeneric )
+		return;
+	LinkedTree tree;
+	ASSERT_TRUE( tree.Created );
+	ASSERT_GT( tree.Id, 0 );
+	RootListener& outer = tree.Outer;
+	ASSERT_GT( tree.Watcher.addWatch( tree.Base + "/unwatched", &outer, false ), 0 );
+	tree.Watcher.watch();
+	ASSERT_TRUE( renameFile( tree.Base + "/unwatched", tree.Elsewhere + "/moved" ) );
+	EXPECT_TRUE( outer.waitForMissed( 1 ) );
+	EXPECT_TRUE( tree.Listener.waitForMissed( 1 ) );
+	EXPECT_TRUE( createFile( tree.Elsewhere + "/moved/target/late", "x" ) );
+	EXPECT_TRUE( tree.Listener.reports( tree.Root, "file" ) );
+	EXPECT_EQ( -1, tree.Listener.indexOf( efsw::Actions::Add, "late" ) );
+	EXPECT_EQ( 1u, tree.Watcher.directories().size() );
+}
+
 #endif
