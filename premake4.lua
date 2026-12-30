@@ -57,6 +57,10 @@ function conf_links()
 	if os.is("macosx") then
 		links { "CoreFoundation.framework", "CoreServices.framework" }
 	end
+
+	if os.is("haiku") then
+		links { "be" }
+	end
 end
 
 function conf_excludes()

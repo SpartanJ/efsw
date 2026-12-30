@@ -29,6 +29,7 @@ typedef SOPHIST_uint64 Uint64;
 #define EFSW_PLATFORM_KQUEUE 3
 #define EFSW_PLATFORM_FSEVENTS 4
 #define EFSW_PLATFORM_GENERIC 5
+#define EFSW_PLATFORM_HAIKU 6
 
 #if defined( _WIN32 )
 ///	Any Windows platform
@@ -81,10 +82,14 @@ typedef SOPHIST_uint64 Uint64;
 #define EFSW_OS EFSW_OS_LINUX
 #endif
 
+#elif defined( __HAIKU__ )
+#define EFSW_OS EFSW_OS_HAIKU
+#define EFSW_PLATFORM EFSW_PLATFORM_HAIKU
+
 #else
 #if defined( __SVR4 )
 #define EFSW_OS EFSW_OS_SOLARIS
-#elif defined( __HAIKU__ ) || defined( __BEOS__ )
+#elif defined( __BEOS__ )
 #define EFSW_OS EFSW_OS_HAIKU
 #endif
 

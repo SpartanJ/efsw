@@ -122,6 +122,10 @@ elseif(${CMAKE_SYSTEM_NAME} MATCHES "FreeBSD")
 		src/efsw/FileWatcherKqueue.cpp
 		src/efsw/WatcherKqueue.cpp
 	)
+elseif(${CMAKE_SYSTEM_NAME} MATCHES "Haiku")
+	list(APPEND EFSW_CPP_SOURCE
+		src/efsw/FileWatcherHaiku.cpp
+	)
 endif()
 
 if (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" OR
@@ -139,7 +143,12 @@ if(APPLE)
 	if(BUILD_STATIC_LIBS)
 		target_link_libraries(efsw-static PRIVATE ${MAC_LIBS})
 	endif()
-elseif(NOT(${CMAKE_SYSTEM_NAME} MATCHES "Haiku") AND NOT WIN32)
+elseif(${CMAKE_SYSTEM_NAME} MATCHES "Haiku")
+	target_link_libraries(efsw PRIVATE be)
+	if(BUILD_STATIC_LIBS)
+		target_link_libraries(efsw-static PRIVATE be)
+	endif()
+elseif(NOT WIN32)
 	target_link_libraries(efsw PRIVATE Threads::Threads)
 endif()
 

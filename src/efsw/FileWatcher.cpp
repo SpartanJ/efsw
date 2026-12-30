@@ -19,6 +19,10 @@
 #include <efsw/FileWatcherFSEvents.hpp>
 #define FILEWATCHER_IMPL FileWatcherFSEvents
 #define BACKEND_NAME "FSEvents"
+#elif EFSW_PLATFORM == EFSW_PLATFORM_HAIKU
+#include <efsw/FileWatcherHaiku.hpp>
+#define FILEWATCHER_IMPL FileWatcherHaiku
+#define BACKEND_NAME "Haiku"
 #else
 #define FILEWATCHER_IMPL FileWatcherGeneric
 #define BACKEND_NAME "Generic"
